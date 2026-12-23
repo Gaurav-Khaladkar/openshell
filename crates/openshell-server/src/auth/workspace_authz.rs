@@ -474,6 +474,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hyphen_leading_subject_emits_copyable_remediation_hints() {
+        let store = test_store().await;
+        let subject = "-oAbC123";
+        let principal = user_principal(subject, &["openshell-user"]);
+
+        let non_member_err = authorize_workspace(
+            &store,
+            "openshell-admin",
+            &principal,
+            "default",
+            MinWorkspaceRole::User,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(non_member_err.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            non_member_err.message(),
+            "not a member of workspace 'default'; ask a platform admin to run: \
+             openshell workspace member add --workspace 'default' --subject '-oAbC123' --role user"
+        );
+
+        add_member(&store, "default", subject, ProtoWorkspaceRole::User).await;
+        let insufficient_err = authorize_workspace(
+            &store,
+            "openshell-admin",
+            &principal,
+            "default",
+            MinWorkspaceRole::Admin,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(insufficient_err.code(), tonic::Code::PermissionDenied);
+        assert_eq!(
+            insufficient_err.message(),
+            "workspace role 'admin' required in workspace 'default'; ask a platform admin to run: \
+             openshell workspace member add --workspace 'default' --subject '-oAbC123' --role admin"
+        );
+    }
+
+    #[tokio::test]
     async fn non_member_remediation_shell_quotes_untrusted_subject() {
         let store = test_store().await;
         let principal = user_principal("user'; echo pwned; '$(id)", &["openshell-user"]);

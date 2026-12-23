@@ -2929,7 +2929,7 @@ enum WorkspaceMemberCommands {
         workspace: String,
 
         /// OIDC subject claim identifying the principal.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         subject: String,
 
         /// Role to assign (user or admin).
@@ -2945,7 +2945,7 @@ enum WorkspaceMemberCommands {
         workspace: String,
 
         /// OIDC subject claim identifying the principal.
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         subject: String,
     },
 
@@ -8113,6 +8113,84 @@ mod tests {
                 assert_eq!(service, None);
             }
             other => panic!("expected service delete command, got: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn workspace_member_commands_accept_hyphen_leading_subjects() {
+        for subject in ["-oAbC123", "--leading-double-hyphen"] {
+            let add_space = Cli::try_parse_from([
+                "openshell",
+                "workspace",
+                "member",
+                "add",
+                "--workspace",
+                "default",
+                "--subject",
+                subject,
+                "--role",
+                "user",
+            ])
+            .unwrap_or_else(|error| panic!("workspace member add should parse {subject}: {error}"));
+            assert!(matches!(
+                add_space.command,
+                Some(Commands::Workspace {
+                    command: Some(WorkspaceCommands::Member(WorkspaceMemberCommands::Add {
+                        ref workspace,
+                        subject: ref parsed_subject,
+                        ref role,
+                    })),
+                }) if workspace == "default" && parsed_subject == subject && role == "user"
+            ));
+
+            let eq_arg = format!("--subject={subject}");
+            let add_eq = Cli::try_parse_from([
+                "openshell",
+                "workspace",
+                "member",
+                "add",
+                "--workspace",
+                "default",
+                &eq_arg,
+                "--role",
+                "admin",
+            ])
+            .unwrap_or_else(|error| {
+                panic!("workspace member add = should parse {subject}: {error}")
+            });
+            assert!(matches!(
+                add_eq.command,
+                Some(Commands::Workspace {
+                    command: Some(WorkspaceCommands::Member(WorkspaceMemberCommands::Add {
+                        subject: ref parsed_subject,
+                        ref role,
+                        ..
+                    })),
+                }) if parsed_subject == subject && role == "admin"
+            ));
+
+            let remove = Cli::try_parse_from([
+                "openshell",
+                "workspace",
+                "member",
+                "remove",
+                "--workspace",
+                "default",
+                "--subject",
+                subject,
+            ])
+            .unwrap_or_else(|error| {
+                panic!("workspace member remove should parse {subject}: {error}")
+            });
+            assert!(matches!(
+                remove.command,
+                Some(Commands::Workspace {
+                    command: Some(WorkspaceCommands::Member(WorkspaceMemberCommands::Remove {
+                        ref workspace,
+                        subject: ref parsed_subject,
+                    })),
+                }) if workspace == "default" && parsed_subject == subject
+            ));
         }
     }
 }
