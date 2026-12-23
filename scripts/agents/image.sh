@@ -71,6 +71,54 @@ set_agent_build_engine() {
     source "$ROOT_DIR/tasks/scripts/container-engine.sh"
 }
 
+push_agent_image_with_retry() {
+    local max_attempts="${OPENSHELL_AGENT_PUSH_MAX_ATTEMPTS:-3}"
+    local retry_delay="${OPENSHELL_AGENT_PUSH_RETRY_DELAY_SECONDS:-5}"
+    [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]] || fail "OPENSHELL_AGENT_PUSH_MAX_ATTEMPTS must be a positive integer: $max_attempts"
+    [[ "$retry_delay" =~ ^[0-9]+$ ]] || fail "OPENSHELL_AGENT_PUSH_RETRY_DELAY_SECONDS must be a non-negative integer: $retry_delay"
+
+    local push_log attempt push_rc restore_errexit err_summary
+    push_log="$(mktemp)" || fail "cannot create push output log"
+    for ((attempt = 1; attempt <= max_attempts; attempt++)); do
+        : > "$push_log"
+        restore_errexit=0
+        if [[ $- == *e* ]]; then
+            restore_errexit=1
+            set +e
+        fi
+        ce push "$@" 2>&1 | tee "$push_log" >&2
+        push_rc=${PIPESTATUS[0]}
+        if ((restore_errexit)); then
+            set -e
+        fi
+        if [[ "$push_rc" -eq 0 ]]; then
+            rm -f "$push_log"
+            return 0
+        fi
+        local line
+        err_summary=""
+        while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            line="${line##*$'\r'}"
+            if [[ -n "${line//[[:space:]]/}" ]]; then
+                err_summary="$line"
+            fi
+        done < "$push_log"
+        [[ -n "$err_summary" ]] || err_summary="exit status $push_rc"
+        if ((attempt < max_attempts)); then
+            log "push attempt $attempt/$max_attempts failed: $err_summary; retrying in ${retry_delay}s"
+            if ((retry_delay > 0)); then
+                sleep "$retry_delay"
+            fi
+        fi
+    done
+
+    rm -f "$push_log"
+    PUSH_FAILURE_SUMMARY="$err_summary"
+    PUSH_FAILURE_ATTEMPTS="$max_attempts"
+    return 1
+}
+
 deliver_agent_image() {
     local image_tag="$1"
     case "$IMAGE_MODE" in
@@ -82,14 +130,16 @@ deliver_agent_image() {
         registry)
             log "Publishing '$image_tag'."
             local repository="${image_tag%:*}"
+            PUSH_FAILURE_SUMMARY=""
+            PUSH_FAILURE_ATTEMPTS=""
             if [[ "$CONTAINER_ENGINE" == podman ]]; then
                 # Podman may convert the manifest on push. RepoDigests describes
                 # the local image, not necessarily the manifest in the registry.
                 local digest_dir digest
                 digest_dir="$(mktemp -d)" || fail "cannot create push digest directory"
-                if ! ce push --digestfile "$digest_dir/digest" "$image_tag"; then
+                if ! push_agent_image_with_retry --digestfile "$digest_dir/digest" "$image_tag"; then
                     rm -rf "$digest_dir"
-                    fail "image push failed"
+                    fail "image push failed after $PUSH_FAILURE_ATTEMPTS/$PUSH_FAILURE_ATTEMPTS attempts: $PUSH_FAILURE_SUMMARY"
                 fi
                 digest="$(cat "$digest_dir/digest" 2>/dev/null)" || digest=""
                 rm -rf "$digest_dir"
@@ -97,7 +147,9 @@ deliver_agent_image() {
                 SANDBOX_FROM="$repository@$digest"
                 return
             fi
-            ce push "$image_tag" || fail "image push failed"
+            if ! push_agent_image_with_retry "$image_tag"; then
+                fail "image push failed after $PUSH_FAILURE_ATTEMPTS/$PUSH_FAILURE_ATTEMPTS attempts: $PUSH_FAILURE_SUMMARY"
+            fi
             SANDBOX_FROM="$(ce image inspect "$image_tag" --format '{{json .RepoDigests}}' | ruby -rjson -e '
               digests = JSON.parse(STDIN.read) || []
               normalize = lambda do |repository|

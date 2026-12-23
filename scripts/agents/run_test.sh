@@ -265,3 +265,106 @@ launch_repo
 grep -Fxq 'main_only: yes  # only-if OPTION_REPO=acme/main' "$tmp/openshell.calls"
 if launch_repo --option repo=acme/WIDGETS; then echo 'accepted a value outside the pattern' >&2; exit 1; fi
 echo 'ok - option patterns and placeholders render one provider per repository'
+
+
+# --publish-image retries transient push failures, logs the Tooling image digest,
+# and aborts persistent push failures before touching providers, settings, or sandboxes.
+mkdir -p "$tmp/pub-agent/providers"
+cat > "$tmp/pub-agent/Dockerfile" <<'DOCKER'
+FROM scratch
+DOCKER
+cat > "$tmp/pub-agent/agent.yaml" <<'YAML'
+id: fixture
+payload_version: 1
+prompt_template: agent://prompt.md
+profile_paths: [providers]
+sandbox:
+  gateway: test
+  from: agent://Dockerfile
+harness: {default: codex, supported: {codex: {}}}
+providers:
+  - id: repo
+    name: fixture-repo
+    profile: fixture-repo
+    credentials:
+      - env: FIXTURE_TOKEN
+        source: {kind: host_command, command: "echo pub-token"}
+settings:
+  - key: fixture
+    value: enabled
+YAML
+printf 'id: fixture-repo\npath: "/repos/acme/**"\n' > "$tmp/pub-agent/providers/repo.yaml"
+printf '%s\n' '{{USER_PROMPT}}' > "$tmp/pub-agent/prompt.md"
+
+publish_digest="sha256:$(printf 'b%.0s' {1..64})"
+cat > "$tmp/bin/docker" <<SH
+#!/usr/bin/env bash
+set -euo pipefail
+case "\$1" in
+    --version) echo 'Docker test stub' ;;
+    buildx) exit 0 ;;
+    push)
+        attempt=1
+        if [[ -f "\$TEST_PUSH_ATTEMPTS_FILE" ]]; then
+            attempt=\$(( \$(cat "\$TEST_PUSH_ATTEMPTS_FILE") + 1 ))
+        fi
+        printf '%s\n' "\$attempt" > "\$TEST_PUSH_ATTEMPTS_FILE"
+        if [[ -n "\${TEST_PUSH_FAIL_BEFORE:-}" && "\$attempt" -le "\$TEST_PUSH_FAIL_BEFORE" ]]; then
+            echo "\${TEST_PUSH_ERROR:-timeout awaiting response headers}" >&2
+            exit 1
+        fi
+        if [[ "\${TEST_PUSH_STATUS:-0}" -ne 0 && -n "\${TEST_PUSH_ERROR:-}" ]]; then
+            echo "\$TEST_PUSH_ERROR" >&2
+        fi
+        exit "\${TEST_PUSH_STATUS:-0}"
+        ;;
+    image) printf '["registry.test/team/gator@%s"]\n' "$publish_digest" ;;
+    *) exit 91 ;;
+esac
+SH
+cat > "$tmp/bin/openshell" <<'SH'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "$OPENSHELL_CALLS"
+case "$*" in
+    *'gateway info --output json') echo '{"compute_drivers":[{"name":"kubernetes"}]}' ;;
+    *'sandbox create'*) printf '%s\n' "$@" > "$LAUNCH_ARGS" ;;
+    *) ;;
+esac
+SH
+chmod +x "$tmp/bin/docker" "$tmp/bin/openshell"
+
+: > "$tmp/openshell.calls"
+rm -f "$tmp/pub-attempts"
+PATH="$tmp/bin:$PATH" OPENSHELL_BIN="$tmp/bin/openshell" OPENSHELL_CALLS="$tmp/openshell.calls" \
+    CONTAINER_ENGINE=docker CODEX_AUTH_ACCOUNT_ID=fixture-account LAUNCH_ARGS="$tmp/launch.args" \
+    OPENSHELL_AGENT_PUSH_RETRY_DELAY_SECONDS=0 \
+    TEST_PUSH_ATTEMPTS_FILE="$tmp/pub-attempts" TEST_PUSH_FAIL_BEFORE=1 \
+    TEST_PUSH_ERROR='net/http: timeout awaiting response headers' \
+    bash "$SCRIPT_DIR/run.sh" --agent "$tmp/pub-agent" --gateway test --name fixture \
+    --publish-image registry.test/team/gator:tooling --once 'task' > "$tmp/launch.log" 2>&1
+grep -Fq 'openshell-agent-launcher: push attempt 1/3 failed: net/http: timeout awaiting response headers; retrying in 0s' "$tmp/launch.log"
+grep -Fq "openshell-agent-launcher: Tooling image: registry.test/team/gator@$publish_digest" "$tmp/launch.log"
+grep -Fxq "registry.test/team/gator@$publish_digest" "$tmp/launch.args"
+
+: > "$tmp/openshell.calls"
+: > "$tmp/launch.args"
+rm -f "$tmp/pub-attempts"
+if PATH="$tmp/bin:$PATH" OPENSHELL_BIN="$tmp/bin/openshell" OPENSHELL_CALLS="$tmp/openshell.calls" \
+    CONTAINER_ENGINE=docker CODEX_AUTH_ACCOUNT_ID=fixture-account LAUNCH_ARGS="$tmp/launch.args" \
+    OPENSHELL_AGENT_PUSH_RETRY_DELAY_SECONDS=0 \
+    TEST_PUSH_ATTEMPTS_FILE="$tmp/pub-attempts" TEST_PUSH_STATUS=1 \
+    TEST_PUSH_ERROR='unauthorized: authentication required' \
+    bash "$SCRIPT_DIR/run.sh" --agent "$tmp/pub-agent" --gateway test --name fixture \
+    --publish-image registry.test/team/gator:tooling --once 'task' > "$tmp/launch.log" 2>&1; then
+    echo 'persistent push failure succeeded unexpectedly' >&2
+    exit 1
+fi
+grep -Fq 'error: image push failed after 3/3 attempts: unauthorized: authentication required' "$tmp/launch.log"
+if grep -Eq 'profile|provider|sandbox|setting' "$tmp/openshell.calls"; then
+    echo 'persistent push failure modified gateway/provider/sandbox state' >&2
+    cat "$tmp/openshell.calls" >&2
+    exit 1
+fi
+[[ ! -s "$tmp/launch.args" ]]
+echo 'ok - publish-image retries transient failures cleanly and leaves state untouched on persistent error'

@@ -36,8 +36,22 @@ echo "docker $*" >> "$CALLS"
 case "$1" in
     --version) echo 'Docker test stub' ;;
     push)
+        attempt=1
+        if [[ -n "${TEST_PUSH_ATTEMPTS_FILE:-}" ]]; then
+            if [[ -f "$TEST_PUSH_ATTEMPTS_FILE" ]]; then
+                attempt=$(( $(cat "$TEST_PUSH_ATTEMPTS_FILE") + 1 ))
+            fi
+            printf '%s\n' "$attempt" > "$TEST_PUSH_ATTEMPTS_FILE"
+        fi
+        if [[ -n "${TEST_PUSH_FAIL_BEFORE:-}" && "$attempt" -le "$TEST_PUSH_FAIL_BEFORE" ]]; then
+            echo "${TEST_PUSH_ERROR:-failed commit on ref: net/http: timeout awaiting response headers}" >&2
+            exit 1
+        fi
         if [[ "${2:-}" == --digestfile && "${TEST_SKIP_DIGEST:-0}" != 1 ]]; then
             printf '%s\n' "${TEST_PUSH_DIGEST:-sha256:$TEST_DIGEST}" > "$3"
+        fi
+        if [[ "${TEST_PUSH_STATUS:-0}" -ne 0 && -n "${TEST_PUSH_ERROR:-}" ]]; then
+            echo "$TEST_PUSH_ERROR" >&2
         fi
         exit "${TEST_PUSH_STATUS:-0}"
         ;;
@@ -60,6 +74,11 @@ run_transport() (
     K3D_CLUSTER="${TEST_CLUSTER:-}"
     PUBLISH_IMAGE="${TEST_PUBLISH:-}"
     CONTAINER_ENGINE="${TEST_ENGINE:-docker}"
+    if [[ "${TEST_USE_DEFAULT_PUSH_RETRY_DELAY:-0}" == 1 ]]; then
+        unset OPENSHELL_AGENT_PUSH_RETRY_DELAY_SECONDS
+    else
+        export OPENSHELL_AGENT_PUSH_RETRY_DELAY_SECONDS="${TEST_PUSH_RETRY_DELAY:-0}"
+    fi
     unset _CONTAINER_ENGINE_LOADED CONTAINER_ENGINE_TARGET
     prepare_agent_image_transport
     if [[ "$IMAGE_MODE" == prebuilt ]]; then
@@ -134,3 +153,53 @@ echo 'ok - Docker delivery retains the local-engine path'
 TEST_DRIVER=podman TEST_ENGINE=podman run_transport > "$tmp/out"
 grep -Fxq 'openshell/agent-gator:test' "$tmp/out"
 echo 'ok - Podman delivery retains the local-engine path'
+
+cat > "$tmp/bin/sleep" <<'SH'
+#!/usr/bin/env bash
+echo "sleep $*" >> "$CALLS"
+SH
+chmod +x "$tmp/bin/sleep"
+
+# Transient Docker push failure recovers on retry and resolves RepoDigests.
+: > "$CALLS"
+rm -f "$tmp/attempts"
+TEST_USE_DEFAULT_PUSH_RETRY_DELAY=1 TEST_PUSH_ATTEMPTS_FILE="$tmp/attempts" TEST_PUSH_FAIL_BEFORE=1 \
+    TEST_PUSH_ERROR='net/http: timeout awaiting response headers' \
+    TEST_PUBLISH=registry.test/team/gator:tooling \
+    run_transport > "$tmp/out" 2> "$tmp/error"
+[[ "$(grep -c '^docker push registry.test/team/gator:tooling$' "$CALLS")" == 2 ]] || fail 'expected 2 docker push attempts'
+grep -Fq 'sleep 5' "$CALLS" || fail 'expected default 5s backoff between retries'
+grep -Fq 'push attempt 1/3 failed: net/http: timeout awaiting response headers; retrying in 5s' "$tmp/error" || fail 'missing retry log for docker attempt 1'
+grep -Fxq "registry.test/team/gator@sha256:$TEST_DIGEST" "$tmp/out" || fail 'expected pinned digest output after docker retry'
+echo 'ok - transient Docker push failures retry with logging and still resolve digest'
+
+# Transient Podman push failure recovers on retry and resolves the final --digestfile.
+: > "$CALLS"
+rm -f "$tmp/attempts"
+TEST_ENGINE=podman TEST_PUSH_ATTEMPTS_FILE="$tmp/attempts" TEST_PUSH_FAIL_BEFORE=2 \
+    TEST_PUSH_ERROR='blob upload timeout' \
+    TEST_PUBLISH=registry.test/team/gator:tooling \
+    TEST_PUSH_DIGEST="$pushed_digest" \
+    run_transport > "$tmp/out" 2> "$tmp/error"
+[[ "$(grep -c 'push --digestfile ' "$CALLS")" == 3 ]] || fail 'expected 3 podman push attempts'
+grep -Fq 'push attempt 1/3 failed: blob upload timeout; retrying in 0s' "$tmp/error" || fail 'missing retry log for podman attempt 1'
+grep -Fq 'push attempt 2/3 failed: blob upload timeout; retrying in 0s' "$tmp/error" || fail 'missing retry log for podman attempt 2'
+grep -Fxq "registry.test/team/gator@$pushed_digest" "$tmp/out" || fail 'expected pinned digest output after podman retries'
+echo 'ok - transient Podman push failures retry with logging and still resolve digest'
+
+# Persistent push failure (e.g. authentication error) exhausts bounded attempts and surfaces actionable error.
+: > "$CALLS"
+rm -f "$tmp/attempts"
+TEST_PUSH_ATTEMPTS_FILE="$tmp/attempts" TEST_PUSH_STATUS=1 \
+    TEST_PUSH_ERROR='unauthorized: authentication required' \
+    TEST_PUBLISH=registry.test/team/gator:tooling \
+    expect_failure run_transport
+[[ "$(cat "$tmp/attempts")" == 3 ]] || fail 'expected bounded 3 push attempts on persistent failure'
+grep -Fq 'push attempt 1/3 failed: unauthorized: authentication required; retrying in 0s' "$tmp/error" || fail 'missing persistent failure attempt 1 log'
+grep -Fq 'push attempt 2/3 failed: unauthorized: authentication required; retrying in 0s' "$tmp/error" || fail 'missing persistent failure attempt 2 log'
+grep -Fq 'error: image push failed after 3/3 attempts: unauthorized: authentication required' "$tmp/error" || fail 'missing actionable persistent push error'
+echo 'ok - persistent push failure stops after bounded retries with actionable error'
+
+OPENSHELL_AGENT_PUSH_MAX_ATTEMPTS=0 TEST_PUBLISH=registry.test/team/gator:tooling expect_failure run_transport
+TEST_PUSH_RETRY_DELAY=bad TEST_PUBLISH=registry.test/team/gator:tooling expect_failure run_transport
+echo 'ok - invalid push retry settings fail closed'
