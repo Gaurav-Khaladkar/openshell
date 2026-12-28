@@ -1,0 +1,205 @@
+---
+# SPDX-License-Identifier: Apache-2.0
+title: "ServiceDiscovery API"
+sidebar-title: "ServiceDiscovery API"
+description: "Consume sandbox application route snapshots and watches from openshell.v1.ServiceDiscovery with bearer or OU=discovery mTLS authentication."
+keywords: "OpenShell, ServiceDiscovery, gRPC, GetServiceRouteSnapshot, WatchServiceRoutes, OU=discovery, Envoy, Service Router"
+---
+
+`openshell.v1.ServiceDiscovery` exposes the accepted application route locations
+for sandboxes running behind the
+[supervisor application listener](/how-it-works/gateways/configuration#supervisor-application-listener).
+External ingress proxies, such as the supported
+[Envoy service router](/how-it-works/gateways/service-router), consume this
+gRPC service to map incoming TLS SNI hostnames to the owning supervisor's TLS
+endpoint.
+
+<Note>
+Application listeners and service discovery are experimental. Match gateway,
+supervisor, sandbox runtime, and router versions. Route entries represent
+accepted installation evidence, not application health or ingress readiness.
+</Note>
+
+## RPCs
+
+Defined in `proto/openshell.proto`:
+
+| RPC | Type | Purpose |
+| --- | --- | --- |
+| `GetServiceRouteSnapshot` | Unary | Returns one complete `ServiceRouteSnapshot` for the requested workspace scope. |
+| `WatchServiceRoutes` | Server-streaming | Sends an initial full `ServiceRouteSnapshot`, then sends full replacement snapshots whenever the view `revision` changes (including refreshed `expires_at` hints), for up to 1 minute. |
+
+Both RPCs require `[openshell.supervisor.app_listener].enabled = true` on the
+gateway. When the listener is disabled, both return `FAILED_PRECONDITION`
+without collecting routes or starting a watch.
+
+```mermaid
+sequenceDiagram
+    participant C as "Discovery consumer"
+    participant G as "OpenShell gateway"
+    C->>G: "WatchServiceRoutes(workspace_scope)"
+    G-->>C: "Initial ServiceRouteSnapshot (full view + revision)"
+    loop "Every 1s (up to 1 minute)"
+        G->>G: "Reauthorize and check maintained route index"
+        opt "revision changed (route change or expires_at bucket)"
+            G-->>C: "Replacement ServiceRouteSnapshot"
+        end
+    end
+    G-->>C: "Stream closes cleanly after 1m"
+    C->>G: "Reconnect and relist"
+```
+
+## Request scope
+
+Both `GetServiceRouteSnapshotRequest` and `WatchServiceRoutesRequest` accept a
+single `workspace_scope` field (`openshell.datamodel.v1.WorkspaceSelector` in
+`proto/datamodel.proto`):
+
+| Field | Behavior |
+| --- | --- |
+| `workspace` | Selects one explicitly named workspace (for example `"default"` or `"team-a"`). Empty names are invalid. Gateway workspace names are capped at 63 characters (`MAX_ROUTABLE_NAME_LEN`). |
+| `all_workspaces` | Empty marker message (`{}`) selecting all active (non-terminating) workspaces, including workspaces created after the watch opens. Terminating workspaces are omitted. |
+
+To follow multiple named workspaces from one consumer, open one watch per
+workspace and merge the views locally, keeping each workspace's replacement
+and error state separate.
+
+```json
+{"workspaceScope": {"workspace": "team-a"}}
+```
+
+```json
+{"workspaceScope": {"allWorkspaces": {}}}
+```
+
+## Discovery-certificate authority vs. user authorization
+
+`ServiceDiscovery` separates noninteractive discovery-reader mTLS identities
+from ordinary user/API authorization. A discovery certificate is **not** a user
+or operator credential, and workspace selectors on a discovery consumer only
+filter the routes returned — they do not narrow the certificate's authority.
+
+| Identity class | Named workspace (`workspace`) | Platform-wide (`all_workspaces`) | Authority boundary |
+| --- | --- | --- | --- |
+| Discovery mTLS (`OU=discovery`) | Allowed when `discovery_enabled = true` | Allowed when `discovery_enabled = true` | Installation-wide, read-only discovery authority only. Takes precedence over `OU=operator` if both OUs appear. Cannot be combined with bearer credentials. Remains restricted when `discovery_enabled = false`. Grants no user, operator, admin, application, exec, forwarding, or provider authority. |
+| Operator mTLS (`OU=operator`) | Requires workspace `user` access | Requires platform admin authority | Follows standard operator authorization. |
+| User / API identity (bearer / OIDC) | Requires `sandbox:read` scope and workspace `user` role | Requires explicit platform admin role (unless `allow_unauthenticated_users` is explicitly enabled for local development) | Checked per workspace membership; `all_workspaces` does not grant cross-workspace access to ordinary users. |
+
+All other principal types are rejected with `PERMISSION_DENIED`.
+
+To enable discovery-only mTLS readers, set:
+
+```toml
+[openshell.gateway.mtls_auth]
+discovery_enabled = true
+```
+
+See [discovery client certificates](/kubernetes/managing-certificates#discovery-client-certificates)
+for cert-manager issuance and renewal. Certificate expiry is rechecked on each
+request and during active watches. Removing CA trust applies to new TLS
+handshakes; close existing connections when revoking trust. Disabling
+`discovery_enabled` requires restarting gateway replicas to terminate existing
+discovery authority.
+
+<Warning>
+An accepted `OU=discovery` certificate can read route locations across the
+entire installation. Restrict issuance under the trusted client CA, and never
+treat a discovery certificate as application authentication.
+</Warning>
+
+## Snapshot and route fields
+
+### `ServiceRouteSnapshot`
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `routes` | `repeated DiscoveredServiceRoute` | Complete set of live routes for the selected scope, sorted by `(workspace, sandbox, name)`. Absent routes must be removed on a successful replacement. |
+| `revision` | `string` | Opaque hex SHA-256 equality token computed over the encoded snapshot (including `expires_at` values). Implies no ordering across replicas or server restarts. |
+
+### `DiscoveredServiceRoute`
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `workspace` | `string` | Workspace containing the sandbox. |
+| `sandbox` | `string` | Canonical sandbox object name. |
+| `name` | `string` | Canonical service name. Empty identifies the unnamed service. |
+| `hostname` | `string` | Application hostname. Preserve this value as TLS SNI and HTTP authority when routing to `endpoint`. |
+| `endpoint` | `ServiceRouteEndpoint` | Supervisor TLS listener address (`host` IP and `port`). Never addresses a workload port directly. |
+| `installation_version` | `string` | Opaque hex SHA-256 fingerprint covering the attachment identity (sandbox ID, supervisor instance ID, runtime identity, ownership epoch, pool route, service domain, host, port, and route declaration bytes). Changes on attachment, backend, or declaration replacement, not on control-session reconnect. |
+| `declaration_revision` | `uint64` | Resource version of the declared service route. |
+| `expires_at` | `google.protobuf.Timestamp` | In-memory consumer refresh hint (bucketed in 5-second windows, 25–30 seconds ahead). Does not expire the supervisor's installed route or grant/revoke serving authority. |
+
+## Watch lifecycle and semantics
+
+- **Full replacement:** The first watch message and every subsequent message
+  contain a complete snapshot for the requested scope. Do not treat messages as
+  incremental diffs.
+- **Refresh and reauthorization cadence:** Active watches re-read the maintained
+  route index and reauthorize every `1s`, sending a new message only when
+  `revision` changes (including when `expires_at` advances into the next
+  5-second bucket).
+- **Bounded lifetime:** Each watch stream ends after `1 minute`. Clients should
+  reconnect and relist cleanly.
+- **Errors are not empty views:** A failed RPC or aborted watch stream does not
+  mean a workspace has zero routes. Consumers decide whether to retain accepted
+  routes during transient errors (`UNAVAILABLE`, `RESOURCE_EXHAUSTED`,
+  `DEADLINE_EXCEEDED`) and should clear/revoke routes on definitive errors
+  (`UNAUTHENTICATED`, `PERMISSION_DENIED`, `NOT_FOUND`, `INVALID_ARGUMENT`,
+  `FAILED_PRECONDITION`, `DATA_LOSS`).
+- **Timeouts:** Setup and each watch refresh share a `10s` deadline. Sending a
+  queued watch update times out after `5s`.
+- **Credential rotation:** Mount certificate and key files together in one
+  Secret directory without `subPath` so consumers read a consistent projected
+  generation (`..data`) when reconnecting after the 1-minute watch ends.
+
+## Limits and configuration
+
+Per-gateway-process watch admission budgets are configured under
+`[openshell.gateway.auth.discovery]` (all values must be positive):
+
+```toml
+[openshell.gateway.auth.discovery]
+max_watches = 128
+max_watches_per_principal = 64
+max_workspace_cache_bytes = 67108864
+```
+
+Additional per-process limits enforced in
+`crates/openshell-server/src/grpc/service_discovery.rs`:
+
+| Limit | Value | Notes |
+| --- | --- | --- |
+| Snapshot / combined response payload | `4 MiB` | Encoded protobuf response limit (`MAX_BYTES - 128`). |
+| Active-workspace metadata (`all_workspaces`) | `4 MiB` | Combined workspace record payload scanned per `all_workspaces` refresh. |
+| Unary snapshot concurrency | `16` total, `4` per principal, `8` per workspace | Separate from watch budgets. |
+| Background index refreshes | `4` concurrent | Recovery synchronization runs every `30s`; idle index slots stop after `5s`. |
+| Single-workspace watches | `16` per workspace per gateway process | Applies to explicit `workspace` selectors only; `all_workspaces` watches bypass per-workspace tenant quotas. |
+| Cached workspace index slots | `16` per gateway process | Evicts idle slots when full; returns `RESOURCE_EXHAUSTED` (`"discovery cache busy"`) when all 16 slots are simultaneously in use (tracked in issue `#6884`). |
+
+<Note>
+Size `max_watches` and `max_watches_per_principal` for the number of consumer
+replicas multiplied by their workspace subscriptions, leaving headroom for
+reconnects. Identities sharing one certificate share the per-principal budget.
+For finite `workspace` selectors, each gateway process admits at most **16
+concurrent watches per workspace** (`WATCHES_PER_WORKSPACE`), even when
+`max_watches` and `max_watches_per_principal` are higher.
+</Note>
+
+## Error codes
+
+| gRPC code | Typical cause |
+| --- | --- |
+| `FAILED_PRECONDITION` | `[openshell.supervisor.app_listener].enabled` is `false`. |
+| `UNAUTHENTICATED` | Missing, invalid, or expired credential (including expired `OU=discovery` certificates). |
+| `PERMISSION_DENIED` | `discovery_enabled` is `false`, caller lacks workspace `user` role / `sandbox:read` scope, caller lacks platform admin for `all_workspaces`, or principal type is unsupported. |
+| `NOT_FOUND` | Selected named workspace does not exist. |
+| `INVALID_ARGUMENT` | Empty or invalid workspace name. |
+| `RESOURCE_EXHAUSTED` | Snapshot size, workspace metadata budget, unary concurrency, caller/global/per-workspace watch budget, or workspace cache slot capacity exceeded. |
+| `UNAVAILABLE` | Storage failure, workspace set changed during collection, or `10s` setup/refresh deadline exceeded. |
+| `INTERNAL` | Corrupt stored workspace/installation record or invalid freshness timestamp. |
+
+## Related documentation
+
+- [Deploy the Envoy Service Router](/how-it-works/gateways/service-router)
+- [Gateway configuration: supervisor application listener](/how-it-works/gateways/configuration#supervisor-application-listener)
+- [Managing certificates: discovery client certificates](/kubernetes/managing-certificates#discovery-client-certificates)

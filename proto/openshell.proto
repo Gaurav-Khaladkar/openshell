@@ -986,8 +986,19 @@ service OpenShell {
 // Experimental: application ingress consumers discover routes independently of sandbox
 // management. The installation-report contract requires coordinated gateway,
 // supervisor, and discovery-consumer upgrades; mixed lease/report versions are unsupported.
+//
+// Authorization:
+// - The authorization options below apply to user/API identities (bearer/OIDC):
+//   named workspace selectors require `sandbox:read` and workspace `user` role,
+//   and `all_workspaces` requires explicit platform-admin authority.
+// - Opt-in `OU=discovery` mTLS certificates (`mtls_auth.discovery_enabled = true`)
+//   carry installation-wide, read-only discovery authority across named and
+//   `all_workspaces` selectors, independently of user/operator authorization, and
+//   grant no user, operator, admin, or application-request authority.
 service ServiceDiscovery {
   // Read installed application routes; expires_at is a consumer refresh hint.
+  // Accepts user/API identities per the authorization option below or an
+  // opt-in `OU=discovery` mTLS certificate.
   rpc GetServiceRouteSnapshot(GetServiceRouteSnapshotRequest) returns (GetServiceRouteSnapshotResponse) {
     option (openshell.options.v1.authorization) = {
       auth_mode: "bearer"
@@ -996,7 +1007,11 @@ service ServiceDiscovery {
     };
   }
 
-  // Full replacement views; reauthorize during the bounded watch lifetime.
+  // Full replacement views; reauthorize during the bounded 1-minute watch lifetime.
+  // Accepts user/API identities per the authorization option below or an
+  // opt-in `OU=discovery` mTLS certificate. Explicit single-workspace watches
+  // are capped at 16 per workspace per gateway process (`all_workspaces` bypasses
+  // per-workspace tenant quotas).
   rpc WatchServiceRoutes(WatchServiceRoutesRequest) returns (stream WatchServiceRoutesResponse) {
     option (openshell.options.v1.authorization) = {
       auth_mode: "bearer"
