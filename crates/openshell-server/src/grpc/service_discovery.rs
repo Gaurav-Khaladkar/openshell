@@ -41,7 +41,7 @@ pub type RouteWatchStream = ReceiverStream<Result<WatchServiceRoutesResponse, St
 // them indefinitely by varying subjects or workspace names.
 const MAX_UNARY: usize = 16;
 const MAX_COLLECTIONS: usize = 4;
-const MAX_CACHED_WORKSPACES: usize = 16;
+const TOTAL_CACHE_BUDGET_FACTOR: usize = 16;
 const UNARY_PER_PRINCIPAL: usize = 4;
 const WATCHES_PER_WORKSPACE: usize = 16;
 type CacheSlot = Arc<index::Slot>;
@@ -201,7 +201,22 @@ impl DiscoveryState {
         Ok(permits)
     }
 
+    fn total_cache_budget(&self) -> usize {
+        self.max_workspace_cache_bytes
+            .saturating_mul(TOTAL_CACHE_BUDGET_FACTOR)
+    }
+
+    pub(super) fn evict_excess(&self, keep: &str) {
+        let budget = self.total_cache_budget();
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        evict_cache_to_budget(&mut cache, budget, keep);
+    }
+
     fn slot(&self, workspace: &str) -> Result<CacheSlot, Status> {
+        let budget = self.total_cache_budget();
         let mut cache = self
             .cache
             .lock()
@@ -211,21 +226,36 @@ impl DiscoveryState {
             *used = now;
             return Ok(slot.clone());
         }
-        if cache.len() >= MAX_CACHED_WORKSPACES {
-            let oldest = cache
-                .iter()
-                .filter(|(_, (_, slot))| Arc::strong_count(slot) == 1)
-                .min_by_key(|(_, (used, _))| *used)
-                .map(|(name, _)| name.clone());
-            if let Some(oldest) = oldest {
-                cache.remove(&oldest);
-            } else {
-                return Err(Status::resource_exhausted("discovery cache busy"));
-            }
-        }
+        evict_cache_to_budget(&mut cache, budget, workspace);
         let slot = Arc::new(index::Slot::new());
         cache.insert(workspace.to_string(), (now, slot.clone()));
         Ok(slot)
+    }
+}
+
+fn evict_cache_to_budget(
+    cache: &mut std::collections::HashMap<String, (tokio::time::Instant, CacheSlot)>,
+    budget: usize,
+    keep: &str,
+) {
+    let mut total = cache
+        .values()
+        .map(|(_, slot)| slot.cached_bytes())
+        .fold(0usize, usize::saturating_add);
+    while total > budget {
+        // Evict stopped unreferenced slots before running/sleeping workers so
+        // maintained incremental indexes are not torn down unnecessarily.
+        let victim = cache
+            .iter()
+            .filter(|(name, (_, slot))| name.as_str() != keep && Arc::strong_count(slot) == 1)
+            .min_by_key(|(_, (used, slot))| (slot.is_running(), *used))
+            .map(|(name, _)| name.clone());
+        let Some(name) = victim else {
+            break;
+        };
+        if let Some((_, removed)) = cache.remove(&name) {
+            total = total.saturating_sub(removed.cached_bytes());
+        }
     }
 }
 

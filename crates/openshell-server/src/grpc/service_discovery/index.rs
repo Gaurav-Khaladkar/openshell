@@ -25,6 +25,7 @@ pub(super) struct Slot {
     changes: tokio::sync::watch::Sender<u64>,
     frame: tokio::sync::watch::Sender<Frame>,
     usage: std::sync::Mutex<Usage>,
+    cached_bytes: std::sync::atomic::AtomicUsize,
 }
 
 struct Usage {
@@ -50,7 +51,33 @@ impl Slot {
                 used_at: tokio::time::Instant::now(),
                 running: false,
             }),
+            cached_bytes: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    pub fn cached_bytes(&self) -> usize {
+        self.cached_bytes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn set_cached_bytes_for_test(&self, bytes: usize) {
+        self.cached_bytes
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .running
+    }
+
+    #[cfg(test)]
+    pub fn set_running_for_test(&self, running: bool) {
+        self.usage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .running = running;
     }
 
     pub fn generation(&self) -> u64 {
@@ -110,11 +137,18 @@ impl Slot {
                             .acquire()
                             .await
                             .map_err(|_| Status::unavailable("discovery index closed"))?;
-                        slot.index.lock().await.refresh(&state, &workspace).await
+                        let mut index = slot.index.lock().await;
+                        let result = index.refresh(&state, &workspace).await;
+                        slot.cached_bytes.store(
+                            index.cached_bytes(),
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                        result
                     }
                     .await;
                     let failed = result.is_err();
                     slot.publish(generation, result);
+                    state.discovery.evict_excess(&workspace);
                     drop(state);
                     drop(slot);
                     let recovery = tokio::time::sleep(if failed {
@@ -215,6 +249,12 @@ pub(super) struct Index {
 }
 
 impl Index {
+    pub fn cached_bytes(&self) -> usize {
+        self.view
+            .cache_bytes()
+            .saturating_add(self.authority.cache_bytes())
+    }
+
     fn installations(&self, workspace: &str) -> Result<Vec<Installation>, Status> {
         let records: Vec<_> = self
             .view

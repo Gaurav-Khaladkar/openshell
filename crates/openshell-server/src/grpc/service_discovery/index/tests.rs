@@ -848,3 +848,66 @@ async fn invalidations_are_local_to_cached_workspaces_and_ignore_config_only_cha
     assert_eq!(changed.generation(), changed_before + 2);
     assert_eq!(unrelated.generation(), unrelated_before + 1);
 }
+
+#[tokio::test]
+async fn more_than_16_workspaces_stay_cached_without_busy_errors_or_thrash() {
+    let (state, owner, report) = installed_fixture().await;
+    accept(&state, &owner, &report).await.unwrap();
+    // Simulate >16 workspaces held concurrently (for example during cold hydration).
+    let mut held = Vec::new();
+    for i in 0..20 {
+        let ws = format!("ws-{i:02}");
+        held.push(state.discovery.slot(&ws).unwrap());
+    }
+    assert_eq!(state.discovery.cache.lock().unwrap().len(), 20);
+    for (i, slot) in held.iter().enumerate() {
+        let ws = format!("ws-{i:02}");
+        cached_snapshot(&state, &ws).await.unwrap();
+        assert!(Arc::ptr_eq(slot, &state.discovery.slot(&ws).unwrap()));
+    }
+    drop(held);
+    // Sleeping workers under the combined byte budget must remain cached without eviction.
+    for i in 0..20 {
+        let ws = format!("ws-{i:02}");
+        cached_snapshot(&state, &ws).await.unwrap();
+    }
+    assert_eq!(state.discovery.cache.lock().unwrap().len(), 20);
+}
+
+#[tokio::test]
+async fn byte_budget_evicts_stopped_slots_before_running_slots() {
+    use openshell_core::config::DiscoveryLimits;
+    let discovery = DiscoveryState::new(&DiscoveryLimits {
+        max_workspace_cache_bytes: 100,
+        ..DiscoveryLimits::default()
+    })
+    .unwrap();
+    // Combined budget is 16 * 100 = 1600 bytes.
+    let stopped = discovery.slot("stopped-old").unwrap();
+    stopped.set_cached_bytes_for_test(1000);
+    stopped.set_running_for_test(false);
+    let running = discovery.slot("running-old").unwrap();
+    running.set_cached_bytes_for_test(500);
+    running.set_running_for_test(true);
+    let current = discovery.slot("current").unwrap();
+    current.set_cached_bytes_for_test(500);
+    current.set_running_for_test(true);
+    drop((stopped, running, current));
+    discovery.evict_excess("current");
+    let cache = discovery.cache.lock().unwrap();
+    assert!(!cache.contains_key("stopped-old"));
+    assert!(cache.contains_key("running-old"));
+    assert!(cache.contains_key("current"));
+    drop(cache);
+
+    // Unreferenced slots over budget are skipped while callers hold references
+    // instead of failing with a busy error.
+    let pinned_running = discovery.slot("running-old").unwrap();
+    pinned_running.set_cached_bytes_for_test(1200);
+    discovery.evict_excess("current");
+    assert!(discovery.cache.lock().unwrap().contains_key("running-old"));
+    drop(pinned_running);
+    discovery.evict_excess("current");
+    assert!(!discovery.cache.lock().unwrap().contains_key("running-old"));
+    assert!(discovery.cache.lock().unwrap().contains_key("current"));
+}

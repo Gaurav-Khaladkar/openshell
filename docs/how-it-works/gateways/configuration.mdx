@@ -3031,12 +3031,18 @@ retry, while failed reads still return errors rather than partial snapshots. A
 are generated in memory; supervisor serving does not depend on those hints or
 control-plane availability.
 
-Each gateway caches at most 16 workspace indexes. Each index accounts for up to
+Each workspace index accounts for up to
 `auth.discovery.max_workspace_cache_bytes` (64 MiB by default) across payloads,
 labels, and indexes, including undeployed declarations and referenced supervisor
-authority. Overflow returns `RESOURCE_EXHAUSTED`; increase the budget for larger
-workspaces while allowing memory for concurrent refreshes. Unused workers stop
-after five seconds. Initial hydration continues if a caller times out. Retry
+authority. Overflow within a single workspace returns `RESOURCE_EXHAUSTED`;
+increase the budget for larger workspaces while allowing memory for concurrent
+refreshes. Rather than capping the cache at 16 workspace slots, the gateway
+bounds retained indexes across workspaces to
+`16 * auth.discovery.max_workspace_cache_bytes` (1 GiB by default), evicting
+stopped unreferenced slots before active or sleeping workers and never failing
+admission with `"discovery cache busy"` when existing slots are busy. Unused
+workers stop after five seconds. Initial hydration continues if a caller times
+out. Retry
 `UNAVAILABLE` while the index becomes ready; a request waits for invalidations
 known when it started, without waiting for later writes to stop.
 Watches recheck
