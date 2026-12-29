@@ -33,7 +33,7 @@ navigation:
       path: how-it-works/gateways/configuration.mdx
     - page: "Service Router"
       path: how-it-works/gateways/service-router.mdx
-    - page: "ServiceDiscovery API"
+    - page: "Service Discovery"
       path: how-it-works/gateways/service-discovery.mdx
     - page: "Container Deployment"
       path: how-it-works/gateways/container-deployment.mdx
