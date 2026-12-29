@@ -42,6 +42,9 @@ pub type RouteWatchStream = ReceiverStream<Result<WatchServiceRoutesResponse, St
 const MAX_UNARY: usize = 16;
 const MAX_COLLECTIONS: usize = 4;
 const TOTAL_CACHE_BUDGET_FACTOR: usize = 16;
+// Fixed accounting per cached workspace entry (Slot, Index, watch channels,
+// mutexes, and map entry overhead) so empty workspaces cannot accumulate unboundedly.
+pub(super) const SLOT_OVERHEAD_BYTES: usize = 4096;
 const UNARY_PER_PRINCIPAL: usize = 4;
 const WATCHES_PER_WORKSPACE: usize = 16;
 type CacheSlot = Arc<index::Slot>;
@@ -226,11 +229,17 @@ impl DiscoveryState {
             *used = now;
             return Ok(slot.clone());
         }
-        evict_cache_to_budget(&mut cache, budget, workspace);
         let slot = Arc::new(index::Slot::new());
         cache.insert(workspace.to_string(), (now, slot.clone()));
+        evict_cache_to_budget(&mut cache, budget, workspace);
         Ok(slot)
     }
+}
+
+fn slot_accounted_bytes(name: &str, slot: &CacheSlot) -> usize {
+    SLOT_OVERHEAD_BYTES
+        .saturating_add(name.len())
+        .saturating_add(slot.cached_bytes())
 }
 
 fn evict_cache_to_budget(
@@ -239,8 +248,8 @@ fn evict_cache_to_budget(
     keep: &str,
 ) {
     let mut total = cache
-        .values()
-        .map(|(_, slot)| slot.cached_bytes())
+        .iter()
+        .map(|(name, (_, slot))| slot_accounted_bytes(name, slot))
         .fold(0usize, usize::saturating_add);
     while total > budget {
         // Evict stopped unreferenced slots before running/sleeping workers so
@@ -254,8 +263,20 @@ fn evict_cache_to_budget(
             break;
         };
         if let Some((_, removed)) = cache.remove(&name) {
-            total = total.saturating_sub(removed.cached_bytes());
+            total = total.saturating_sub(slot_accounted_bytes(&name, &removed));
         }
+    }
+}
+
+struct SlotRelease<'a> {
+    discovery: &'a DiscoveryState,
+    slot: Option<CacheSlot>,
+}
+
+impl Drop for SlotRelease<'_> {
+    fn drop(&mut self) {
+        drop(self.slot.take());
+        self.discovery.evict_excess("");
     }
 }
 
@@ -263,11 +284,12 @@ async fn cached_snapshot(
     state: &Arc<ServerState>,
     workspace: &str,
 ) -> Result<ServiceRouteSnapshot, Status> {
-    state
-        .discovery
-        .slot(workspace)?
-        .read(state, workspace)
-        .await
+    let release = SlotRelease {
+        discovery: &state.discovery,
+        slot: Some(state.discovery.slot(workspace)?),
+    };
+    let slot = release.slot.as_ref().expect("slot held for read");
+    slot.read(state, workspace).await
 }
 
 #[derive(Clone)]

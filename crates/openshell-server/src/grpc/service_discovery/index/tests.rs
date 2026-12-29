@@ -849,65 +849,175 @@ async fn invalidations_are_local_to_cached_workspaces_and_ignore_config_only_cha
     assert_eq!(unrelated.generation(), unrelated_before + 1);
 }
 
-#[tokio::test]
-async fn more_than_16_workspaces_stay_cached_without_busy_errors_or_thrash() {
-    let (state, owner, report) = installed_fixture().await;
-    accept(&state, &owner, &report).await.unwrap();
-    // Simulate >16 workspaces held concurrently (for example during cold hydration).
-    let mut held = Vec::new();
-    for i in 0..20 {
-        let ws = format!("ws-{i:02}");
-        held.push(state.discovery.slot(&ws).unwrap());
-    }
-    assert_eq!(state.discovery.cache.lock().unwrap().len(), 20);
-    for (i, slot) in held.iter().enumerate() {
-        let ws = format!("ws-{i:02}");
-        cached_snapshot(&state, &ws).await.unwrap();
-        assert!(Arc::ptr_eq(slot, &state.discovery.slot(&ws).unwrap()));
-    }
-    drop(held);
-    // Sleeping workers under the combined byte budget must remain cached without eviction.
-    for i in 0..20 {
-        let ws = format!("ws-{i:02}");
-        cached_snapshot(&state, &ws).await.unwrap();
-    }
-    assert_eq!(state.discovery.cache.lock().unwrap().len(), 20);
+async fn populate_workspace(
+    state: &Arc<ServerState>,
+    workspace: &str,
+) -> crate::supervisor_owner::OwnerGuard {
+    let mut sandbox = state
+        .store
+        .get_message::<Sandbox>("sandbox")
+        .await
+        .unwrap()
+        .unwrap();
+    let sandbox_id = format!("sandbox-{workspace}");
+    let meta = sandbox.metadata.as_mut().unwrap();
+    meta.id = sandbox_id.clone();
+    meta.workspace = workspace.to_string();
+    meta.annotations
+        .remove(crate::supervisor_owner::SUPERVISOR_INSTANCE_ANNOTATION);
+    let identity = crate::auth::sandbox_session::PersistedSandboxIdentity::new().unwrap();
+    identity.write(&mut meta.annotations);
+    state.store.put_message(&sandbox).await.unwrap();
+    let mut endpoint = state
+        .store
+        .get_message::<ServiceEndpoint>("endpoint")
+        .await
+        .unwrap()
+        .unwrap();
+    let meta = endpoint.metadata.as_mut().unwrap();
+    meta.id = format!("endpoint-{workspace}");
+    meta.workspace = workspace.to_string();
+    endpoint.sandbox_id = sandbox_id.clone();
+    state.store.put_message(&endpoint).await.unwrap();
+    let owner = SupervisorOwnerIndex::new(state.store.clone(), OWNER_TTL)
+        .publish_term(
+            &sandbox_id,
+            &format!("session-{workspace}"),
+            &format!("instance-{workspace}"),
+            1,
+            Some(identity.auth_epoch),
+            "replica",
+            "local://replica",
+        )
+        .await
+        .unwrap();
+    crate::grpc::service_advertisement::test_support::shared_assignment(state, &sandbox).await;
+    let config = crate::grpc::policy::build_sandbox_config_snapshot(state, &sandbox)
+        .await
+        .unwrap();
+    let report = SupervisorServiceAdvertisement {
+        service_domain: state.config.supervisor_app_listener.domain(),
+        configuration_instance_id: config.configuration_instance_id,
+        config_revision: config.config_revision,
+        routes: config.service_routes,
+        lease_sequence: 1,
+    };
+    accept(state, &owner, &report).await.unwrap();
+    owner
 }
 
 #[tokio::test]
-async fn byte_budget_evicts_stopped_slots_before_running_slots() {
+async fn more_than_16_populated_workspaces_hydrate_concurrently_without_thrash() {
+    let (state, owner, report) = installed_fixture().await;
+    accept(&state, &owner, &report).await.unwrap();
+    let mut owners = vec![owner];
+    let workspaces: Vec<String> = (0..20).map(|i| format!("ws-{i:02}")).collect();
+    for ws in &workspaces {
+        owners.push(populate_workspace(&state, ws).await);
+    }
+
+    // Concurrent cold hydration across 20 populated workspaces (exceeding the
+    // old 16-slot limit and the 4-permit collections semaphore) must succeed.
+    let initial = futures::future::try_join_all(
+        workspaces
+            .iter()
+            .map(|ws| cached_snapshot(&state, ws)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(initial.len(), 20);
+    for snapshot in &initial {
+        assert_eq!(snapshot.routes.len(), 1);
+    }
+    assert_eq!(state.discovery.cache.lock().unwrap().len(), 20);
+
+    let mut before = Vec::new();
+    for ws in &workspaces {
+        let slot = state.discovery.slot(ws).unwrap();
+        let refreshes = slot.index.lock().await.refreshes;
+        before.push((ws.clone(), slot, refreshes));
+    }
+
+    // Repeated reads must reuse the same cached slots and incremental indexes
+    // without evicting or forcing cold rebuilds.
+    let repeated = futures::future::try_join_all(
+        workspaces
+            .iter()
+            .map(|ws| cached_snapshot(&state, ws)),
+    )
+    .await
+    .unwrap();
+    for snapshot in &repeated {
+        assert_eq!(snapshot.routes.len(), 1);
+    }
+    for (ws, old_slot, refreshes_before) in before {
+        let slot = state.discovery.slot(&ws).unwrap();
+        assert!(Arc::ptr_eq(&old_slot, &slot));
+        assert_eq!(slot.index.lock().await.refreshes, refreshes_before);
+    }
+}
+
+#[tokio::test]
+async fn byte_budget_evicts_stopped_slots_and_cleans_up_after_release() {
     use openshell_core::config::DiscoveryLimits;
-    let discovery = DiscoveryState::new(&DiscoveryLimits {
-        max_workspace_cache_bytes: 100,
+    let (mut state, owner, report) = installed_fixture().await;
+    accept(&state, &owner, &report).await.unwrap();
+    // Combined budget is 16 * 1024 = 16_384 bytes (including SLOT_OVERHEAD_BYTES).
+    Arc::get_mut(&mut state).unwrap().discovery = DiscoveryState::new(&DiscoveryLimits {
+        max_workspace_cache_bytes: 1024,
         ..DiscoveryLimits::default()
     })
     .unwrap();
-    // Combined budget is 16 * 100 = 1600 bytes.
+    let discovery = &state.discovery;
     let stopped = discovery.slot("stopped-old").unwrap();
-    stopped.set_cached_bytes_for_test(1000);
+    stopped.set_cached_bytes_for_test(6000);
     stopped.set_running_for_test(false);
     let running = discovery.slot("running-old").unwrap();
-    running.set_cached_bytes_for_test(500);
+    running.set_cached_bytes_for_test(3000);
     running.set_running_for_test(true);
     let current = discovery.slot("current").unwrap();
-    current.set_cached_bytes_for_test(500);
+    current.set_cached_bytes_for_test(3000);
     current.set_running_for_test(true);
     drop((stopped, running, current));
-    discovery.evict_excess("current");
-    let cache = discovery.cache.lock().unwrap();
-    assert!(!cache.contains_key("stopped-old"));
-    assert!(cache.contains_key("running-old"));
-    assert!(cache.contains_key("current"));
-    drop(cache);
 
-    // Unreferenced slots over budget are skipped while callers hold references
-    // instead of failing with a busy error.
+    discovery.evict_excess("current");
+    {
+        let cache = discovery.cache.lock().unwrap();
+        assert!(!cache.contains_key("stopped-old"));
+        assert!(cache.contains_key("running-old"));
+        assert!(cache.contains_key("current"));
+    }
+
+    // Temporary overshoot is allowed while all candidates remain referenced,
+    // then cleaned up automatically when the caller releases its handle via
+    // cached_snapshot's drop guard.
     let pinned_running = discovery.slot("running-old").unwrap();
-    pinned_running.set_cached_bytes_for_test(1200);
+    pinned_running.set_cached_bytes_for_test(10_000);
     discovery.evict_excess("current");
     assert!(discovery.cache.lock().unwrap().contains_key("running-old"));
     drop(pinned_running);
-    discovery.evict_excess("current");
+    cached_snapshot(&state, "current").await.unwrap();
     assert!(!discovery.cache.lock().unwrap().contains_key("running-old"));
     assert!(discovery.cache.lock().unwrap().contains_key("current"));
+}
+
+#[test]
+fn empty_workspace_slots_charge_overhead_and_evict_under_budget() {
+    use openshell_core::config::DiscoveryLimits;
+    // Budget is 16 * 1024 = 16_384 bytes. Each empty slot charges
+    // SLOT_OVERHEAD_BYTES (4096) + workspace name length (8) = 4104 bytes, so
+    // at most 3 empty slots fit simultaneously (3 * 4104 = 12_312 <= 16_384).
+    let discovery = DiscoveryState::new(&DiscoveryLimits {
+        max_workspace_cache_bytes: 1024,
+        ..DiscoveryLimits::default()
+    })
+    .unwrap();
+    for i in 0..10 {
+        let _ = discovery.slot(&format!("empty-{i:02}")).unwrap();
+    }
+    let cache = discovery.cache.lock().unwrap();
+    assert_eq!(cache.len(), 3);
+    assert!(cache.contains_key("empty-07"));
+    assert!(cache.contains_key("empty-08"));
+    assert!(cache.contains_key("empty-09"));
 }

@@ -122,12 +122,19 @@ impl Slot {
                     else {
                         return;
                     };
-                    {
+                    let idle = {
                         let mut usage = slot.usage.lock().expect("discovery index usage lock");
                         if usage.used_at.elapsed() >= IDLE_TIMEOUT {
                             usage.running = false;
-                            return;
+                            true
+                        } else {
+                            false
                         }
+                    };
+                    if idle {
+                        drop(slot);
+                        state.discovery.evict_excess("");
+                        return;
                     }
                     // Startup hydration survives an individual RPC's deadline.
                     let result = async {
@@ -171,9 +178,20 @@ impl Slot {
                         let Some(slot) = weak_slot.upgrade() else {
                             return;
                         };
-                        let mut usage = slot.usage.lock().expect("discovery index usage lock");
-                        if usage.used_at.elapsed() >= IDLE_TIMEOUT {
-                            usage.running = false;
+                        let idle = {
+                            let mut usage = slot.usage.lock().expect("discovery index usage lock");
+                            if usage.used_at.elapsed() >= IDLE_TIMEOUT {
+                                usage.running = false;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if idle {
+                            drop(slot);
+                            if let Some(state) = weak_state.upgrade() {
+                                state.discovery.evict_excess("");
+                            }
                             return;
                         }
                     }
