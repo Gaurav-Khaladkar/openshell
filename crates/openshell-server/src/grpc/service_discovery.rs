@@ -305,6 +305,7 @@ fn evict_cache_to_budget(cache: &mut DiscoveryCache, budget: usize, keep: &str) 
         };
         if let Some(removed) = cache.slots.remove(&name) {
             cache.accounted_bytes = cache.accounted_bytes.saturating_sub(removed.charged);
+            removed.slot.mark_evicted();
         }
     }
 }

@@ -125,7 +125,7 @@ async fn hints_refresh_without_one_second_scans_and_missed_notifications_have_a_
     let slot = state.discovery.slot("default");
     let first = slot.index.lock().await.refreshes;
     let mut frame = slot.frame.borrow().clone().unwrap();
-    frame.1.as_mut().unwrap().routes[0].expires_at =
+    frame.2.as_mut().unwrap().routes[0].expires_at =
         Some(openshell_core::time::timestamp_from_millis(current_time_ms() - 1).unwrap());
     slot.frame.send_replace(Some(frame));
     assert!(
@@ -1032,7 +1032,6 @@ fn empty_workspace_slots_charge_overhead_and_evict_under_budget() {
     assert!(cache.slots.contains_key("empty-09"));
 }
 
-
 #[tokio::test]
 async fn warm_reads_do_not_scan_cache_below_budget_and_evict_when_over() {
     use openshell_core::config::DiscoveryLimits;
@@ -1046,7 +1045,9 @@ async fn warm_reads_do_not_scan_cache_below_budget_and_evict_when_over() {
     .unwrap();
 
     for count in [5usize, 20usize] {
-        let names: Vec<String> = (0..count).map(|i| format!("empty-{count}-{i:02}")).collect();
+        let names: Vec<String> = (0..count)
+            .map(|i| format!("empty-{count}-{i:02}"))
+            .collect();
         for name in &names {
             cached_snapshot(&state, name).await.unwrap();
         }
@@ -1132,17 +1133,21 @@ async fn abandoned_hydrations_skip_storage_and_stay_evictable_after_idle_timeout
     let stale_a = {
         let state = state.clone();
         tokio::spawn(async move {
-            let _ =
-                tokio::time::timeout(Duration::from_millis(20), cached_snapshot(&state, "stale-a"))
-                    .await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(20),
+                cached_snapshot(&state, "stale-a"),
+            )
+            .await;
         })
     };
     let stale_b = {
         let state = state.clone();
         tokio::spawn(async move {
-            let _ =
-                tokio::time::timeout(Duration::from_millis(20), cached_snapshot(&state, "stale-b"))
-                    .await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(20),
+                cached_snapshot(&state, "stale-b"),
+            )
+            .await;
         })
     };
     tokio::task::yield_now().await;
@@ -1174,15 +1179,185 @@ async fn abandoned_hydrations_skip_storage_and_stay_evictable_after_idle_timeout
         .unwrap();
     assert_eq!(snapshot.routes.len(), 1);
 
-    let stale_a_slot = state.discovery.slot("stale-a");
-    let stale_b_slot = state.discovery.slot("stale-b");
+    let first_slot = state.discovery.slot("stale-a");
+    let second_slot = state.discovery.slot("stale-b");
     tokio::time::timeout(Duration::from_secs(3), async {
-        while stale_a_slot.is_running() || stale_b_slot.is_running() {
+        while first_slot.is_running() || second_slot.is_running() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
     .unwrap();
-    assert_eq!(stale_a_slot.index.lock().await.refreshes, 0);
-    assert_eq!(stale_b_slot.index.lock().await.refreshes, 0);
+    assert_eq!(first_slot.index.lock().await.refreshes, 0);
+    assert_eq!(second_slot.index.lock().await.refreshes, 0);
+}
+
+#[tokio::test]
+async fn live_reader_waiting_past_idle_timeout_still_hydrates() {
+    let (state, owner, report) = installed_fixture().await;
+    accept(&state, &owner, &report).await.unwrap();
+    let busy = state
+        .discovery
+        .collections
+        .clone()
+        .acquire_many_owned(u32::try_from(MAX_COLLECTIONS).unwrap())
+        .await
+        .unwrap();
+
+    tokio::time::pause();
+    let live = {
+        let state = state.clone();
+        tokio::spawn(async move { cached_snapshot(&state, "default").await })
+    };
+    tokio::task::yield_now().await;
+    tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    drop(busy);
+    tokio::time::resume();
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(3), live)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.routes.len(), 1);
+}
+
+#[tokio::test]
+async fn evicted_queued_worker_exits_before_permits_release() {
+    use openshell_core::config::DiscoveryLimits;
+    let (mut state, owner, report) = installed_fixture().await;
+    accept(&state, &owner, &report).await.unwrap();
+    // Budget fits one empty slot (4096 + 7 = 4103 bytes) plus headroom, not two.
+    Arc::get_mut(&mut state).unwrap().discovery = DiscoveryState::new(&DiscoveryLimits {
+        max_workspace_cache_bytes: 512,
+        ..DiscoveryLimits::default()
+    })
+    .unwrap();
+    let busy = state
+        .discovery
+        .collections
+        .clone()
+        .acquire_many_owned(u32::try_from(MAX_COLLECTIONS).unwrap())
+        .await
+        .unwrap();
+
+    let queued_counter = {
+        let reader = tokio::time::timeout(
+            Duration::from_millis(20),
+            cached_snapshot(&state, "evict-me"),
+        )
+        .await;
+        assert!(reader.is_err());
+        Arc::clone(
+            &state
+                .discovery
+                .cache
+                .lock()
+                .unwrap()
+                .slots["evict-me"]
+                .slot
+                .queued_workers,
+        )
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while queued_counter.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Inserting a newer slot exceeds the budget and evicts "evict-me".
+    let live_slot = state.discovery.slot("default");
+    assert!(
+        !state
+            .discovery
+            .cache
+            .lock()
+            .unwrap()
+            .slots
+            .contains_key("evict-me")
+    );
+
+    // The evicted worker must exit while permits remain held.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while queued_counter.load(std::sync::atomic::Ordering::Acquire) > 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    drop(live_slot);
+    drop(busy);
+    let snapshot =
+        tokio::time::timeout(Duration::from_secs(3), cached_snapshot(&state, "default"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.routes.len(), 1);
+}
+
+#[tokio::test]
+async fn freshness_update_and_publish_keep_frame_charge_consistent() {
+    let (state, _, _) = installed_fixture().await;
+    let slot = state.discovery.slot("default");
+    let small = ServiceRouteSnapshot {
+        routes: vec![DiscoveredServiceRoute {
+            workspace: "default".into(),
+            sandbox: "s".into(),
+            name: "a".into(),
+            hostname: "a.s.default.example.test".into(),
+            ..Default::default()
+        }],
+        revision: "rev-1".into(),
+    };
+    let larger = ServiceRouteSnapshot {
+        routes: (0..8)
+            .map(|i| DiscoveredServiceRoute {
+                workspace: "default".into(),
+                sandbox: format!("sandbox-{i}"),
+                name: format!("svc-{i}"),
+                hostname: format!("svc-{i}.sandbox-{i}.default.example.test"),
+                ..Default::default()
+            })
+            .collect(),
+        revision: "rev-2".into(),
+    };
+    let larger_bytes = snapshot_bytes(&larger);
+
+    for i in 0..50u64 {
+        let generation = i * 2 + 1;
+        slot.publish(generation, Ok(small.clone()));
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let publish_slot = Arc::clone(&slot);
+        let publish_frame = larger.clone();
+        let publish_barrier = Arc::clone(&barrier);
+        let pub_task = tokio::spawn(async move {
+            publish_barrier.wait().await;
+            publish_slot.publish(generation + 1, Ok(publish_frame));
+        });
+        let fresh_slot = Arc::clone(&slot);
+        let fresh_frame = small.clone();
+        let fresh_barrier = Arc::clone(&barrier);
+        let fresh_task = tokio::spawn(async move {
+            fresh_barrier.wait().await;
+            fresh_slot.apply_freshness_hint(generation, "rev-1", &fresh_frame);
+        });
+        pub_task.await.unwrap();
+        fresh_task.await.unwrap();
+        state.discovery.record_slot_bytes("default", &slot);
+
+        let stored = slot.frame.borrow().clone().unwrap();
+        assert_eq!(stored.0, generation + 1);
+        assert_eq!(stored.1, larger_bytes);
+        assert_eq!(
+            stored.1,
+            frame_bytes(&stored.2),
+            "frame charge must stay serialized with frame contents"
+        );
+        let cache = state.discovery.cache.lock().unwrap();
+        assert_eq!(cache.accounted_bytes, slot_accounted_bytes("default", &slot));
+    }
 }

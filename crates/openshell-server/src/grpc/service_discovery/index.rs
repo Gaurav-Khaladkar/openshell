@@ -18,20 +18,51 @@ mod tests;
 const RECOVERY_REFRESH: Duration = Duration::from_secs(30);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(5);
 
-type Frame = Option<(u64, Result<ServiceRouteSnapshot, Status>)>;
+type Frame = Option<(u64, usize, Result<ServiceRouteSnapshot, Status>)>;
 
 pub(super) struct Slot {
     pub index: tokio::sync::Mutex<Index>,
     changes: tokio::sync::watch::Sender<u64>,
     frame: tokio::sync::watch::Sender<Frame>,
+    evicted: tokio::sync::watch::Sender<bool>,
     usage: std::sync::Mutex<Usage>,
     index_bytes: std::sync::atomic::AtomicUsize,
-    frame_bytes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    queued_workers: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 struct Usage {
     used_at: tokio::time::Instant,
     running: bool,
+    waiters: usize,
+}
+
+struct ReaderGuard<'a>(&'a Slot);
+
+impl Drop for ReaderGuard<'_> {
+    fn drop(&mut self) {
+        let mut usage = self.0.usage.lock().expect("discovery index usage lock");
+        usage.waiters = usage.waiters.saturating_sub(1);
+        usage.used_at = tokio::time::Instant::now();
+    }
+}
+
+#[cfg(test)]
+struct QueuedGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+#[cfg(test)]
+impl QueuedGuard {
+    fn enter(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+#[cfg(test)]
+impl Drop for QueuedGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 impl std::fmt::Debug for Slot {
@@ -48,19 +79,27 @@ impl Slot {
             index: tokio::sync::Mutex::new(Index::default()),
             changes: tokio::sync::watch::channel(0).0,
             frame: tokio::sync::watch::channel(None).0,
+            evicted: tokio::sync::watch::channel(false).0,
             usage: std::sync::Mutex::new(Usage {
                 used_at: tokio::time::Instant::now(),
                 running: false,
+                waiters: 0,
             }),
             index_bytes: std::sync::atomic::AtomicUsize::new(0),
-            frame_bytes: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            queued_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         }
     }
 
     pub fn cached_bytes(&self) -> usize {
+        let frame = self.frame.borrow().as_ref().map_or(0, |(_, bytes, _)| *bytes);
         self.index_bytes
             .load(std::sync::atomic::Ordering::Relaxed)
-            .saturating_add(self.frame_bytes.load(std::sync::atomic::Ordering::Relaxed))
+            .saturating_add(frame)
+    }
+
+    pub fn mark_evicted(&self) {
+        let _ = self.evicted.send(true);
     }
 
     pub fn set_index_bytes(&self, bytes: usize) {
@@ -98,9 +137,32 @@ impl Slot {
     }
 
     pub fn publish(&self, generation: u64, result: Result<ServiceRouteSnapshot, Status>) {
-        self.frame_bytes
-            .store(frame_bytes(&result), std::sync::atomic::Ordering::Relaxed);
-        self.frame.send_replace(Some((generation, result)));
+        let bytes = frame_bytes(&result);
+        self.frame.send_replace(Some((generation, bytes, result)));
+    }
+
+    fn apply_freshness_hint(
+        &self,
+        generation: u64,
+        previous_revision: &str,
+        next: &ServiceRouteSnapshot,
+    ) -> bool {
+        let mut updated = false;
+        let next_bytes = snapshot_bytes(next);
+        self.frame.send_if_modified(|frame| {
+            if let Some((current_generation, current_bytes, Ok(current))) = frame
+                && *current_generation == generation
+                && current.revision == previous_revision
+            {
+                current.clone_from(next);
+                *current_bytes = next_bytes;
+                updated = true;
+                true
+            } else {
+                false
+            }
+        });
+        updated
     }
 
     pub async fn read(
@@ -111,13 +173,13 @@ impl Slot {
         // A read waits for changes known at admission, not for a globally
         // quiet fleet. Later writes must not indefinitely postpone this read.
         let required_generation = self.generation();
+        let _reader = ReaderGuard(self);
         let start = {
             let mut usage = self.usage.lock().expect("discovery index usage lock");
             usage.used_at = tokio::time::Instant::now();
+            usage.waiters = usage.waiters.saturating_add(1);
             let start = !std::mem::replace(&mut usage.running, true);
             if start {
-                self.frame_bytes
-                    .store(0, std::sync::atomic::Ordering::Relaxed);
                 self.frame.send_replace(None);
             }
             start
@@ -127,6 +189,9 @@ impl Slot {
             let weak_slot = Arc::downgrade(self);
             let weak_state = Arc::downgrade(state);
             let mut changes = self.changes.subscribe();
+            let mut evicted = self.evicted.subscribe();
+            #[cfg(test)]
+            let queued_workers = Arc::clone(&self.queued_workers);
             let workspace = workspace.to_string();
             tokio::spawn(async move {
                 loop {
@@ -143,9 +208,21 @@ impl Slot {
                         }
                         Arc::clone(&state.discovery.collections)
                     };
-                    // Wait without pinning the slot or server state so abandoned
-                    // reads remain evictable while storage permits are saturated.
-                    let Ok(_permit) = collections.acquire().await else {
+                    // Wait without pinning the slot or server state so evicted
+                    // slots drop out of the queue while permits are saturated.
+                    if *evicted.borrow_and_update() {
+                        return;
+                    }
+                    let acquired = {
+                        #[cfg(test)]
+                        let _queued = QueuedGuard::enter(&queued_workers);
+                        tokio::select! {
+                            biased;
+                            _ = evicted.wait_for(|done| *done) => return,
+                            acquired = collections.acquire() => acquired,
+                        }
+                    };
+                    let Ok(permit) = acquired else {
                         if let Some(slot) = weak_slot.upgrade() {
                             slot.usage
                                 .lock()
@@ -168,7 +245,7 @@ impl Slot {
                         return;
                     };
                     if stop_if_idle(&slot) {
-                        drop(_permit);
+                        drop(permit);
                         drop(slot);
                         state.discovery.evict_excess("");
                         return;
@@ -179,7 +256,7 @@ impl Slot {
                         let result = index.refresh(&state, &workspace).await;
                         (result, index.cached_bytes())
                     };
-                    drop(_permit);
+                    drop(permit);
                     let failed = result.is_err();
                     slot.set_index_bytes(index_bytes);
                     slot.publish(generation, result);
@@ -222,7 +299,7 @@ impl Slot {
         tokio::time::timeout(SNAPSHOT_TIMEOUT, async {
             loop {
                 let frame = rx.borrow_and_update().clone();
-                if let Some((generation, result)) = frame
+                if let Some((generation, _, result)) = frame
                     && generation >= required_generation
                 {
                     let mut snapshot = result?;
@@ -244,23 +321,7 @@ impl Slot {
                     let next = finish_snapshot(snapshot.routes)?;
                     // Share the refreshed hint frame without overwriting a
                     // concurrent synchronization (including its error).
-                    let mut updated = false;
-                    let next_bytes = snapshot_bytes(&next);
-                    self.frame.send_if_modified(|frame| {
-                        if let Some((current_generation, Ok(current))) = frame
-                            && *current_generation == generation
-                            && current.revision == previous_revision
-                        {
-                            current.clone_from(&next);
-                            self.frame_bytes
-                                .store(next_bytes, std::sync::atomic::Ordering::Relaxed);
-                            updated = true;
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if updated {
+                    if self.apply_freshness_hint(generation, &previous_revision, &next) {
                         state.discovery.record_slot_bytes(workspace, self);
                         state.discovery.evict_excess(workspace);
                     }
@@ -278,7 +339,7 @@ impl Slot {
 
 fn stop_if_idle(slot: &Slot) -> bool {
     let mut usage = slot.usage.lock().expect("discovery index usage lock");
-    if usage.used_at.elapsed() >= IDLE_TIMEOUT {
+    if usage.waiters == 0 && usage.used_at.elapsed() >= IDLE_TIMEOUT {
         usage.running = false;
         true
     } else {
