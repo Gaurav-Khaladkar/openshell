@@ -91,7 +91,11 @@ impl Slot {
     }
 
     pub fn cached_bytes(&self) -> usize {
-        let frame = self.frame.borrow().as_ref().map_or(0, |(_, bytes, _)| *bytes);
+        let frame = self
+            .frame
+            .borrow()
+            .as_ref()
+            .map_or(0, |(_, bytes, _)| *bytes);
         self.index_bytes
             .load(std::sync::atomic::Ordering::Relaxed)
             .saturating_add(frame)

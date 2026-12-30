@@ -1225,15 +1225,8 @@ async fn live_reader_waiting_past_idle_timeout_still_hydrates() {
 
 #[tokio::test]
 async fn evicted_queued_worker_exits_before_permits_release() {
-    use openshell_core::config::DiscoveryLimits;
-    let (mut state, owner, report) = installed_fixture().await;
+    let (state, owner, report) = installed_fixture().await;
     accept(&state, &owner, &report).await.unwrap();
-    // Budget fits one empty slot (4096 + 7 = 4103 bytes) plus headroom, not two.
-    Arc::get_mut(&mut state).unwrap().discovery = DiscoveryState::new(&DiscoveryLimits {
-        max_workspace_cache_bytes: 512,
-        ..DiscoveryLimits::default()
-    })
-    .unwrap();
     let busy = state
         .discovery
         .collections
@@ -1249,16 +1242,14 @@ async fn evicted_queued_worker_exits_before_permits_release() {
         )
         .await;
         assert!(reader.is_err());
-        Arc::clone(
-            &state
-                .discovery
-                .cache
-                .lock()
-                .unwrap()
-                .slots["evict-me"]
-                .slot
-                .queued_workers,
-        )
+        // Fill the aggregate budget without reducing the per-workspace budget
+        // needed to hydrate the populated default workspace after eviction.
+        let slot = state.discovery.slot("evict-me");
+        slot.set_cached_bytes_for_test(
+            state.discovery.total_cache_budget() - slot_accounted_bytes("evict-me", &slot),
+        );
+        state.discovery.record_slot_bytes("evict-me", &slot);
+        Arc::clone(&slot.queued_workers)
     };
     tokio::time::timeout(Duration::from_secs(3), async {
         while queued_counter.load(std::sync::atomic::Ordering::Acquire) == 0 {
@@ -1291,8 +1282,7 @@ async fn evicted_queued_worker_exits_before_permits_release() {
 
     drop(live_slot);
     drop(busy);
-    let snapshot =
-        tokio::time::timeout(Duration::from_secs(3), cached_snapshot(&state, "default"))
+    let snapshot = tokio::time::timeout(Duration::from_secs(3), cached_snapshot(&state, "default"))
         .await
         .unwrap()
         .unwrap();
@@ -1358,7 +1348,10 @@ async fn freshness_update_and_publish_keep_frame_charge_consistent() {
             "frame charge must stay serialized with frame contents"
         );
         let cache = state.discovery.cache.lock().unwrap();
-        assert_eq!(cache.accounted_bytes, slot_accounted_bytes("default", &slot));
+        assert_eq!(
+            cache.accounted_bytes,
+            slot_accounted_bytes("default", &slot)
+        );
     }
 }
 
