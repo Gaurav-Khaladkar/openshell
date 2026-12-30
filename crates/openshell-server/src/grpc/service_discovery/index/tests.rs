@@ -810,9 +810,9 @@ async fn invalidations_are_local_to_cached_workspaces_and_ignore_config_only_cha
     crate::config_delivery::publish_workspace(&state, "default");
     assert_eq!(changed.generation(), changed_before);
     assert_eq!(unrelated.generation(), unrelated_before);
-    let cached = state.discovery.cache.lock().unwrap().len();
+    let cached = state.discovery.cache.lock().unwrap().slots.len();
     state.discovery.invalidate(Some("not-cached"));
-    assert_eq!(state.discovery.cache.lock().unwrap().len(), cached);
+    assert_eq!(state.discovery.cache.lock().unwrap().slots.len(), cached);
     let notify = |selection| {
         let mut request = Request::new(PeerNotifyConfigUpdateRequest {
             scope: Some(Scope::Discovery(WorkspaceSelector { selection })),
@@ -915,7 +915,7 @@ async fn more_than_16_populated_workspaces_hydrate_concurrently_without_thrash()
     for snapshot in &initial {
         assert_eq!(snapshot.routes.len(), 1);
     }
-    assert_eq!(state.discovery.cache.lock().unwrap().len(), 20);
+    assert_eq!(state.discovery.cache.lock().unwrap().slots.len(), 20);
 
     let mut before = Vec::new();
     for ws in &workspaces {
@@ -955,22 +955,25 @@ async fn byte_budget_evicts_stopped_slots_and_cleans_up_after_release() {
     let stopped = discovery.slot("stopped-old");
     stopped.set_cached_bytes_for_test(6000);
     stopped.set_running_for_test(false);
+    discovery.record_slot_bytes("stopped-old", &stopped);
     let running = discovery.slot("running-old");
     running.set_cached_bytes_for_test(3000);
     running.set_running_for_test(true);
+    discovery.record_slot_bytes("running-old", &running);
     let current = discovery.slot("current");
     current.set_cached_bytes_for_test(3000);
     current.set_running_for_test(true);
     // A simulated running worker must have a frame for the later cached read.
     current.publish(current.generation(), Ok(ServiceRouteSnapshot::default()));
+    discovery.record_slot_bytes("current", &current);
     drop((stopped, running, current));
 
     discovery.evict_excess("current");
     {
         let cache = discovery.cache.lock().unwrap();
-        assert!(!cache.contains_key("stopped-old"));
-        assert!(cache.contains_key("running-old"));
-        assert!(cache.contains_key("current"));
+        assert!(!cache.slots.contains_key("stopped-old"));
+        assert!(cache.slots.contains_key("running-old"));
+        assert!(cache.slots.contains_key("current"));
     }
 
     // Temporary overshoot is allowed while all candidates remain referenced,
@@ -978,12 +981,34 @@ async fn byte_budget_evicts_stopped_slots_and_cleans_up_after_release() {
     // cached_snapshot's drop guard.
     let pinned_running = discovery.slot("running-old");
     pinned_running.set_cached_bytes_for_test(10_000);
+    discovery.record_slot_bytes("running-old", &pinned_running);
     discovery.evict_excess("current");
-    assert!(discovery.cache.lock().unwrap().contains_key("running-old"));
+    assert!(
+        discovery
+            .cache
+            .lock()
+            .unwrap()
+            .slots
+            .contains_key("running-old")
+    );
     drop(pinned_running);
     cached_snapshot(&state, "current").await.unwrap();
-    assert!(!discovery.cache.lock().unwrap().contains_key("running-old"));
-    assert!(discovery.cache.lock().unwrap().contains_key("current"));
+    assert!(
+        !discovery
+            .cache
+            .lock()
+            .unwrap()
+            .slots
+            .contains_key("running-old")
+    );
+    assert!(
+        discovery
+            .cache
+            .lock()
+            .unwrap()
+            .slots
+            .contains_key("current")
+    );
 }
 
 #[test]
@@ -1001,8 +1026,163 @@ fn empty_workspace_slots_charge_overhead_and_evict_under_budget() {
         let _ = discovery.slot(&format!("empty-{i:02}"));
     }
     let cache = discovery.cache.lock().unwrap();
-    assert_eq!(cache.len(), 3);
-    assert!(cache.contains_key("empty-07"));
-    assert!(cache.contains_key("empty-08"));
-    assert!(cache.contains_key("empty-09"));
+    assert_eq!(cache.slots.len(), 3);
+    assert!(cache.slots.contains_key("empty-07"));
+    assert!(cache.slots.contains_key("empty-08"));
+    assert!(cache.slots.contains_key("empty-09"));
+}
+
+
+#[tokio::test]
+async fn warm_reads_do_not_scan_cache_below_budget_and_evict_when_over() {
+    use openshell_core::config::DiscoveryLimits;
+    let (mut state, owner, report) = installed_fixture().await;
+    accept(&state, &owner, &report).await.unwrap();
+    // Combined budget is 16 * 8192 = 131_072 bytes, enough for both warm sizes.
+    Arc::get_mut(&mut state).unwrap().discovery = DiscoveryState::new(&DiscoveryLimits {
+        max_workspace_cache_bytes: 8192,
+        ..DiscoveryLimits::default()
+    })
+    .unwrap();
+
+    for count in [5usize, 20usize] {
+        let names: Vec<String> = (0..count).map(|i| format!("empty-{count}-{i:02}")).collect();
+        for name in &names {
+            cached_snapshot(&state, name).await.unwrap();
+        }
+        state.discovery.cache.lock().unwrap().scan_visits = 0;
+        for name in &names {
+            cached_snapshot(&state, name).await.unwrap();
+        }
+        assert_eq!(state.discovery.cache.lock().unwrap().scan_visits, 0);
+    }
+
+    let pinned = state.discovery.slot("empty-5-00");
+    pinned.set_cached_bytes_for_test(200_000);
+    state.discovery.record_slot_bytes("empty-5-00", &pinned);
+    state.discovery.evict_excess("empty-5-01");
+    assert!(
+        state
+            .discovery
+            .cache
+            .lock()
+            .unwrap()
+            .slots
+            .contains_key("empty-5-00")
+    );
+    drop(pinned);
+    cached_snapshot(&state, "empty-5-01").await.unwrap();
+    let cache = state.discovery.cache.lock().unwrap();
+    assert!(cache.scan_visits > 0);
+    assert!(!cache.slots.contains_key("empty-5-00"));
+}
+
+#[tokio::test]
+async fn emptied_index_compacts_tables_and_frame_size_is_charged() {
+    let (state, owner, report) = installed_fixture().await;
+    accept(&state, &owner, &report).await.unwrap();
+    let mut index = Index::default();
+    index.refresh(&state, "default").await.unwrap();
+    assert!(index.cached_bytes() > 0);
+
+    let to_delete: Vec<(String, String)> = index
+        .view
+        .versions
+        .values()
+        .map(|v| (v.object_type.clone(), v.id.clone()))
+        .collect();
+    for (object_type, id) in to_delete {
+        state.store.delete(&object_type, &id).await.unwrap();
+    }
+    index.refresh(&state, "default").await.unwrap();
+    assert_eq!(index.cached_bytes(), 0);
+
+    let slot = state.discovery.slot("default");
+    slot.publish(slot.generation(), Ok(ServiceRouteSnapshot::default()));
+    let empty_frame_bytes = slot.cached_bytes();
+    let larger = ServiceRouteSnapshot {
+        routes: (0..8)
+            .map(|i| DiscoveredServiceRoute {
+                workspace: "default".into(),
+                sandbox: format!("sandbox-{i}"),
+                name: format!("svc-{i}"),
+                hostname: format!("svc-{i}.sandbox-{i}.default.example.test"),
+                ..Default::default()
+            })
+            .collect(),
+        revision: "rev-larger".into(),
+    };
+    slot.publish(slot.generation(), Ok(larger));
+    assert!(slot.cached_bytes() > empty_frame_bytes);
+}
+
+#[tokio::test]
+async fn abandoned_hydrations_skip_storage_and_stay_evictable_after_idle_timeout() {
+    let (state, owner, report) = installed_fixture().await;
+    accept(&state, &owner, &report).await.unwrap();
+    let busy = state
+        .discovery
+        .collections
+        .clone()
+        .acquire_many_owned(u32::try_from(MAX_COLLECTIONS).unwrap())
+        .await
+        .unwrap();
+
+    tokio::time::pause();
+    let stale_a = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(20), cached_snapshot(&state, "stale-a"))
+                    .await;
+        })
+    };
+    let stale_b = {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let _ =
+                tokio::time::timeout(Duration::from_millis(20), cached_snapshot(&state, "stale-b"))
+                    .await;
+        })
+    };
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_millis(50)).await;
+    stale_a.await.unwrap();
+    stale_b.await.unwrap();
+
+    // Queued workers hold only Weak references, so cancelled slots are evictable.
+    {
+        let cache = state.discovery.cache.lock().unwrap();
+        assert_eq!(Arc::strong_count(&cache.slots["stale-a"].slot), 1);
+        assert_eq!(Arc::strong_count(&cache.slots["stale-b"].slot), 1);
+    }
+
+    tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    let live = {
+        let state = state.clone();
+        tokio::spawn(async move { cached_snapshot(&state, "default").await })
+    };
+    tokio::task::yield_now().await;
+    drop(busy);
+    tokio::time::resume();
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(3), live)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.routes.len(), 1);
+
+    let stale_a_slot = state.discovery.slot("stale-a");
+    let stale_b_slot = state.discovery.slot("stale-b");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while stale_a_slot.is_running() || stale_b_slot.is_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(stale_a_slot.index.lock().await.refreshes, 0);
+    assert_eq!(stale_b_slot.index.lock().await.refreshes, 0);
 }

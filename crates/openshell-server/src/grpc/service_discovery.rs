@@ -50,6 +50,21 @@ const WATCHES_PER_WORKSPACE: usize = 16;
 type CacheSlot = Arc<index::Slot>;
 
 #[derive(Debug)]
+struct CacheEntry {
+    used: tokio::time::Instant,
+    slot: CacheSlot,
+    charged: usize,
+}
+
+#[derive(Debug, Default)]
+struct DiscoveryCache {
+    slots: std::collections::HashMap<String, CacheEntry>,
+    accounted_bytes: usize,
+    #[cfg(test)]
+    scan_visits: usize,
+}
+
+#[derive(Debug)]
 pub struct DiscoveryState {
     max_workspace_cache_bytes: usize,
     max_watches_per_principal: usize,
@@ -58,7 +73,7 @@ pub struct DiscoveryState {
     shares: std::sync::Mutex<
         std::collections::HashMap<String, std::sync::Weak<tokio::sync::Semaphore>>,
     >,
-    cache: std::sync::Mutex<std::collections::HashMap<String, (tokio::time::Instant, CacheSlot)>>,
+    cache: std::sync::Mutex<DiscoveryCache>,
 }
 
 impl Default for DiscoveryState {
@@ -97,12 +112,12 @@ impl DiscoveryState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(workspace) = workspace {
-            if let Some((_, slot)) = cache.get(workspace) {
-                slot.invalidate();
+            if let Some(entry) = cache.slots.get(workspace) {
+                entry.slot.invalidate();
             }
         } else {
-            for (_, slot) in cache.values() {
-                slot.invalidate();
+            for entry in cache.slots.values() {
+                entry.slot.invalidate();
             }
         }
     }
@@ -218,6 +233,26 @@ impl DiscoveryState {
         evict_cache_to_budget(&mut cache, budget, keep);
     }
 
+    fn record_slot_bytes(&self, workspace: &str, slot: &CacheSlot) {
+        let mut cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = &mut *cache;
+        let Some(entry) = cache.slots.get_mut(workspace) else {
+            return;
+        };
+        if !Arc::ptr_eq(&entry.slot, slot) {
+            return;
+        }
+        let next = slot_accounted_bytes(workspace, slot);
+        let previous = std::mem::replace(&mut entry.charged, next);
+        cache.accounted_bytes = cache
+            .accounted_bytes
+            .saturating_sub(previous)
+            .saturating_add(next);
+    }
+
     fn slot(&self, workspace: &str) -> CacheSlot {
         let budget = self.total_cache_budget();
         let mut cache = self
@@ -225,12 +260,21 @@ impl DiscoveryState {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let now = tokio::time::Instant::now();
-        if let Some((used, slot)) = cache.get_mut(workspace) {
-            *used = now;
-            return slot.clone();
+        if let Some(entry) = cache.slots.get_mut(workspace) {
+            entry.used = now;
+            return entry.slot.clone();
         }
         let slot = Arc::new(index::Slot::new());
-        cache.insert(workspace.to_string(), (now, slot.clone()));
+        let charged = slot_accounted_bytes(workspace, &slot);
+        cache.accounted_bytes = cache.accounted_bytes.saturating_add(charged);
+        cache.slots.insert(
+            workspace.to_string(),
+            CacheEntry {
+                used: now,
+                slot: slot.clone(),
+                charged,
+            },
+        );
         evict_cache_to_budget(&mut cache, budget, workspace);
         slot
     }
@@ -242,28 +286,25 @@ fn slot_accounted_bytes(name: &str, slot: &CacheSlot) -> usize {
         .saturating_add(slot.cached_bytes())
 }
 
-fn evict_cache_to_budget(
-    cache: &mut std::collections::HashMap<String, (tokio::time::Instant, CacheSlot)>,
-    budget: usize,
-    keep: &str,
-) {
-    let mut total = cache
-        .iter()
-        .map(|(name, (_, slot))| slot_accounted_bytes(name, slot))
-        .fold(0usize, usize::saturating_add);
-    while total > budget {
+fn evict_cache_to_budget(cache: &mut DiscoveryCache, budget: usize, keep: &str) {
+    while cache.accounted_bytes > budget {
+        #[cfg(test)]
+        {
+            cache.scan_visits = cache.scan_visits.saturating_add(cache.slots.len());
+        }
         // Evict stopped unreferenced slots before running/sleeping workers so
         // maintained incremental indexes are not torn down unnecessarily.
         let victim = cache
+            .slots
             .iter()
-            .filter(|(name, (_, slot))| name.as_str() != keep && Arc::strong_count(slot) == 1)
-            .min_by_key(|(_, (used, slot))| (slot.is_running(), *used))
+            .filter(|(name, entry)| name.as_str() != keep && Arc::strong_count(&entry.slot) == 1)
+            .min_by_key(|(_, entry)| (entry.slot.is_running(), entry.used))
             .map(|(name, _)| name.clone());
         let Some(name) = victim else {
             break;
         };
-        if let Some((_, removed)) = cache.remove(&name) {
-            total = total.saturating_sub(slot_accounted_bytes(&name, &removed));
+        if let Some(removed) = cache.slots.remove(&name) {
+            cache.accounted_bytes = cache.accounted_bytes.saturating_sub(removed.charged);
         }
     }
 }
@@ -669,8 +710,14 @@ pub async fn watch(
 #[cfg(test)]
 async fn snapshot(state: &ServerState, workspace: &str) -> Result<ServiceRouteSnapshot, Status> {
     let slot = state.discovery.slot(workspace);
-    let result = slot.index.lock().await.refresh(state, workspace).await;
+    let (result, index_bytes) = {
+        let mut index = slot.index.lock().await;
+        let result = index.refresh(state, workspace).await;
+        (result, index.cached_bytes())
+    };
+    slot.set_index_bytes(index_bytes);
     slot.publish(slot.generation(), result.clone());
+    state.discovery.record_slot_bytes(workspace, &slot);
     result
 }
 

@@ -25,7 +25,8 @@ pub(super) struct Slot {
     changes: tokio::sync::watch::Sender<u64>,
     frame: tokio::sync::watch::Sender<Frame>,
     usage: std::sync::Mutex<Usage>,
-    cached_bytes: std::sync::atomic::AtomicUsize,
+    index_bytes: std::sync::atomic::AtomicUsize,
+    frame_bytes: std::sync::atomic::AtomicUsize,
 }
 
 struct Usage {
@@ -51,18 +52,25 @@ impl Slot {
                 used_at: tokio::time::Instant::now(),
                 running: false,
             }),
-            cached_bytes: std::sync::atomic::AtomicUsize::new(0),
+            index_bytes: std::sync::atomic::AtomicUsize::new(0),
+            frame_bytes: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     pub fn cached_bytes(&self) -> usize {
-        self.cached_bytes.load(std::sync::atomic::Ordering::Relaxed)
+        self.index_bytes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(self.frame_bytes.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn set_index_bytes(&self, bytes: usize) {
+        self.index_bytes
+            .store(bytes, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[cfg(test)]
     pub fn set_cached_bytes_for_test(&self, bytes: usize) {
-        self.cached_bytes
-            .store(bytes, std::sync::atomic::Ordering::Relaxed);
+        self.set_index_bytes(bytes);
     }
 
     pub fn is_running(&self) -> bool {
@@ -90,6 +98,8 @@ impl Slot {
     }
 
     pub fn publish(&self, generation: u64, result: Result<ServiceRouteSnapshot, Status>) {
+        self.frame_bytes
+            .store(frame_bytes(&result), std::sync::atomic::Ordering::Relaxed);
         self.frame.send_replace(Some((generation, result)));
     }
 
@@ -106,11 +116,14 @@ impl Slot {
             usage.used_at = tokio::time::Instant::now();
             let start = !std::mem::replace(&mut usage.running, true);
             if start {
+                self.frame_bytes
+                    .store(0, std::sync::atomic::Ordering::Relaxed);
                 self.frame.send_replace(None);
             }
             start
         };
         if start {
+            state.discovery.record_slot_bytes(workspace, self);
             let weak_slot = Arc::downgrade(self);
             let weak_state = Arc::downgrade(state);
             let mut changes = self.changes.subscribe();
@@ -118,41 +131,59 @@ impl Slot {
             tokio::spawn(async move {
                 loop {
                     let generation = *changes.borrow_and_update();
+                    let collections = {
+                        let (Some(slot), Some(state)) = (weak_slot.upgrade(), weak_state.upgrade())
+                        else {
+                            return;
+                        };
+                        if stop_if_idle(&slot) {
+                            drop(slot);
+                            state.discovery.evict_excess("");
+                            return;
+                        }
+                        Arc::clone(&state.discovery.collections)
+                    };
+                    // Wait without pinning the slot or server state so abandoned
+                    // reads remain evictable while storage permits are saturated.
+                    let Ok(_permit) = collections.acquire().await else {
+                        if let Some(slot) = weak_slot.upgrade() {
+                            slot.usage
+                                .lock()
+                                .expect("discovery index usage lock")
+                                .running = false;
+                            slot.publish(
+                                generation,
+                                Err(Status::unavailable("discovery index closed")),
+                            );
+                            if let Some(state) = weak_state.upgrade() {
+                                state.discovery.record_slot_bytes(&workspace, &slot);
+                                drop(slot);
+                                state.discovery.evict_excess("");
+                            }
+                        }
+                        return;
+                    };
                     let (Some(slot), Some(state)) = (weak_slot.upgrade(), weak_state.upgrade())
                     else {
                         return;
                     };
-                    let idle = {
-                        let mut usage = slot.usage.lock().expect("discovery index usage lock");
-                        if usage.used_at.elapsed() >= IDLE_TIMEOUT {
-                            usage.running = false;
-                            true
-                        } else {
-                            false
-                        }
-                    };
-                    if idle {
+                    if stop_if_idle(&slot) {
+                        drop(_permit);
                         drop(slot);
                         state.discovery.evict_excess("");
                         return;
                     }
                     // Startup hydration survives an individual RPC's deadline.
-                    let result = async {
-                        let _permit = state
-                            .discovery
-                            .collections
-                            .acquire()
-                            .await
-                            .map_err(|_| Status::unavailable("discovery index closed"))?;
+                    let (result, index_bytes) = {
                         let mut index = slot.index.lock().await;
                         let result = index.refresh(&state, &workspace).await;
-                        slot.cached_bytes
-                            .store(index.cached_bytes(), std::sync::atomic::Ordering::Relaxed);
-                        result
-                    }
-                    .await;
+                        (result, index.cached_bytes())
+                    };
+                    drop(_permit);
                     let failed = result.is_err();
+                    slot.set_index_bytes(index_bytes);
                     slot.publish(generation, result);
+                    state.discovery.record_slot_bytes(&workspace, &slot);
                     state.discovery.evict_excess(&workspace);
                     drop(state);
                     drop(slot);
@@ -176,16 +207,7 @@ impl Slot {
                         let Some(slot) = weak_slot.upgrade() else {
                             return;
                         };
-                        let idle = {
-                            let mut usage = slot.usage.lock().expect("discovery index usage lock");
-                            if usage.used_at.elapsed() >= IDLE_TIMEOUT {
-                                usage.running = false;
-                                true
-                            } else {
-                                false
-                            }
-                        };
-                        if idle {
+                        if stop_if_idle(&slot) {
                             drop(slot);
                             if let Some(state) = weak_state.upgrade() {
                                 state.discovery.evict_excess("");
@@ -222,17 +244,26 @@ impl Slot {
                     let next = finish_snapshot(snapshot.routes)?;
                     // Share the refreshed hint frame without overwriting a
                     // concurrent synchronization (including its error).
+                    let mut updated = false;
+                    let next_bytes = snapshot_bytes(&next);
                     self.frame.send_if_modified(|frame| {
                         if let Some((current_generation, Ok(current))) = frame
                             && *current_generation == generation
                             && current.revision == previous_revision
                         {
                             current.clone_from(&next);
+                            self.frame_bytes
+                                .store(next_bytes, std::sync::atomic::Ordering::Relaxed);
+                            updated = true;
                             true
                         } else {
                             false
                         }
                     });
+                    if updated {
+                        state.discovery.record_slot_bytes(workspace, self);
+                        state.discovery.evict_excess(workspace);
+                    }
                     return Ok(next);
                 }
                 rx.changed()
@@ -242,6 +273,34 @@ impl Slot {
         })
         .await
         .map_err(|_| Status::unavailable("service discovery index not ready"))?
+    }
+}
+
+fn stop_if_idle(slot: &Slot) -> bool {
+    let mut usage = slot.usage.lock().expect("discovery index usage lock");
+    if usage.used_at.elapsed() >= IDLE_TIMEOUT {
+        usage.running = false;
+        true
+    } else {
+        false
+    }
+}
+
+fn snapshot_bytes(snapshot: &ServiceRouteSnapshot) -> usize {
+    prost::Message::encoded_len(snapshot)
+        .saturating_add(
+            snapshot
+                .routes
+                .capacity()
+                .saturating_mul(size_of::<DiscoveredServiceRoute>()),
+        )
+        .saturating_add(snapshot.revision.capacity())
+}
+
+fn frame_bytes(result: &Result<ServiceRouteSnapshot, Status>) -> usize {
+    match result {
+        Ok(snapshot) => snapshot_bytes(snapshot),
+        Err(status) => status.message().len(),
     }
 }
 
@@ -267,8 +326,8 @@ pub(super) struct Index {
 impl Index {
     pub fn cached_bytes(&self) -> usize {
         self.view
-            .cache_bytes()
-            .saturating_add(self.authority.cache_bytes())
+            .retained_bytes()
+            .saturating_add(self.authority.retained_bytes())
     }
 
     fn installations(&self, workspace: &str) -> Result<Vec<Installation>, Status> {
