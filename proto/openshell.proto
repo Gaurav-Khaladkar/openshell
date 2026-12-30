@@ -989,8 +989,12 @@ service OpenShell {
 //
 // Authorization:
 // - The authorization options below apply to user/API identities (bearer/OIDC):
-//   named workspace selectors require `sandbox:read` and workspace `user` role,
-//   and `all_workspaces` requires explicit platform-admin authority.
+//   named selectors require `sandbox:read` (when scope enforcement is enabled)
+//   and workspace `user` access, while platform admins bypass membership checks;
+//   `all_workspaces` requires an explicit configured platform-admin role
+//   (LocalDev identities are exempt when `allow_unauthenticated_users` is enabled).
+// - Operator mTLS certificates (`OU=operator`) carry implicit platform-admin
+//   authority and bypass workspace membership checks when operator auth is enabled.
 // - Opt-in `OU=discovery` mTLS certificates (`mtls_auth.discovery_enabled = true`)
 //   carry installation-wide, read-only discovery authority across named and
 //   `all_workspaces` selectors, independently of user/operator authorization, and
