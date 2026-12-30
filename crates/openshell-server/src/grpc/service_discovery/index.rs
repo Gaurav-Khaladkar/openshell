@@ -43,7 +43,6 @@ impl Drop for ReaderGuard<'_> {
     fn drop(&mut self) {
         let mut usage = self.0.usage.lock().expect("discovery index usage lock");
         usage.waiters = usage.waiters.saturating_sub(1);
-        usage.used_at = tokio::time::Instant::now();
     }
 }
 

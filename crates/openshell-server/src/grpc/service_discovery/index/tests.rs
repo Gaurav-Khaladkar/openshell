@@ -1361,3 +1361,62 @@ async fn freshness_update_and_publish_keep_frame_charge_consistent() {
         assert_eq!(cache.accounted_bytes, slot_accounted_bytes("default", &slot));
     }
 }
+
+#[tokio::test]
+async fn expired_reader_does_not_reset_idle_clock_before_live_read() {
+    let (state, owner, report) = installed_fixture().await;
+    accept(&state, &owner, &report).await.unwrap();
+    populate_workspace(&state, "other").await;
+    let rest = state
+        .discovery
+        .collections
+        .clone()
+        .acquire_many_owned(u32::try_from(MAX_COLLECTIONS - 1).unwrap())
+        .await
+        .unwrap();
+    let extra = state
+        .discovery
+        .collections
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+
+    tokio::time::pause();
+    let expired = {
+        let state = state.clone();
+        tokio::spawn(async move { cached_snapshot(&state, "default").await })
+    };
+    tokio::task::yield_now().await;
+    tokio::time::advance(SNAPSHOT_TIMEOUT + Duration::from_secs(1)).await;
+    assert_eq!(
+        expired.await.unwrap().unwrap_err().code(),
+        tonic::Code::Unavailable
+    );
+
+    let live = {
+        let state = state.clone();
+        tokio::spawn(async move { cached_snapshot(&state, "other").await })
+    };
+    tokio::task::yield_now().await;
+    drop(extra);
+    tokio::time::resume();
+
+    let snapshot = tokio::time::timeout(Duration::from_secs(3), live)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(snapshot.routes.len(), 1);
+
+    let expired_slot = state.discovery.slot("default");
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while expired_slot.is_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(expired_slot.index.lock().await.refreshes, 0);
+    drop(rest);
+}
