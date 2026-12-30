@@ -127,7 +127,7 @@ Additional built-in limits enforced in
 | Unary snapshot concurrency | `16` total, `4` per principal, `8` per workspace | Separate from watch budgets. |
 | Background index refreshes | `4` concurrent | Recovery sync every `30s`; idle slots stop after `5s`. |
 | Single-workspace watches | `16` per workspace per gateway process | Explicit `workspace` selectors only (`WATCHES_PER_WORKSPACE`); applies even if global/principal budgets are higher. `all_workspaces` bypasses per-workspace tenant quotas. |
-| Cached workspace index slots | `16` per gateway process | Evicts idle slots when full; returns `RESOURCE_EXHAUSTED` (`"discovery cache busy"`) if all 16 are in use (tracked in `#6884`). |
+| Cached workspace index retention target | `16 * max_workspace_cache_bytes` per gateway process (`1 GiB` default) | Includes `4 KiB` plus workspace key length per slot (plus retained table capacity and published frame bytes). Evicts stopped unreferenced slots first, may temporarily overshoot while all candidates are referenced, and retries eviction after refreshes, reader releases, and idle stops (`#6930`). |
 
 | gRPC code | Typical cause |
 | --- | --- |
@@ -136,7 +136,7 @@ Additional built-in limits enforced in
 | `PERMISSION_DENIED` | `discovery_enabled` is `false`, missing `sandbox:read`/workspace role, missing platform admin for `all_workspaces`, or unsupported principal type. |
 | `NOT_FOUND` | Selected named workspace does not exist. |
 | `INVALID_ARGUMENT` | Empty or invalid workspace name. |
-| `RESOURCE_EXHAUSTED` | Payload, metadata, unary, watch (including the 16-watch per-workspace cap), or cache-slot limit exceeded. |
+| `RESOURCE_EXHAUSTED` | Payload, metadata, unary, watch (including the 16-watch per-workspace cap), or per-workspace `max_workspace_cache_bytes` budget exceeded. |
 | `UNAVAILABLE` | Storage failure, workspace set changed during collection, or `10s` deadline exceeded. |
 | `INTERNAL` | Corrupt stored record or invalid freshness timestamp. |
 
