@@ -99,7 +99,7 @@ Application TLS terminates at the supervisor.
 docker run --rm -p 18443:18443 \
   -v "$PWD/crates/openshell-service-router-envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro" \
   -v "$DISCOVERY_CERT_DIR:/etc/openshell/discovery:ro" \
-  quay.io/ai-openshell/service-router-envoy:VERSION --disable-hot-restart -c /etc/envoy/envoy.yaml
+  quay.io/ai-openshell/service-router-envoy:VERSION -c /etc/envoy/envoy.yaml
 ```
 
 ## Build and validate
