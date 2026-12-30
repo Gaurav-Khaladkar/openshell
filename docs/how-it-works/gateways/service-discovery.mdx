@@ -77,8 +77,8 @@ they do not narrow an `OU=discovery` certificate's installation-wide authority.
 | Identity class | Named `workspace` | `all_workspaces` | Boundary |
 | --- | --- | --- | --- |
 | Discovery mTLS (`OU=discovery`) | Allowed when `discovery_enabled = true` | Allowed when `discovery_enabled = true` | Installation-wide, read-only discovery authority only. Takes precedence over `OU=operator`; cannot be combined with bearer credentials; stays restricted when disabled. Grants no user, operator, admin, application, exec, forwarding, or provider authority. |
-| Operator mTLS (`OU=operator`) | Requires workspace `user` access | Requires platform admin authority | Follows standard operator authorization. |
-| User / API identity (bearer / OIDC) | Requires `sandbox:read` scope and workspace `user` role | Requires explicit platform admin role (unless `allow_unauthenticated_users` is enabled for local development) | Checked per workspace membership; `all_workspaces` grants no cross-workspace access. |
+| Operator mTLS (`OU=operator`) | Allowed when operator authentication is enabled; no workspace membership required | Allowed through implicit platform-admin authority | Grants gateway-wide administration and bypasses workspace membership checks. |
+| User / API identity (bearer / OIDC) | Requires `sandbox:read` when scope enforcement is enabled and workspace `user` access; platform admins bypass membership checks | Requires an explicit configured platform-admin role; LocalDev identities are exempt when `allow_unauthenticated_users` is enabled | Named selectors filter routes. Authorized `all_workspaces` requests return routes across all active workspaces without per-workspace membership checks. |
 
 All other principal types return `PERMISSION_DENIED`. For `discovery_enabled`,
 certificate issuance, renewal, and revocation details, see
