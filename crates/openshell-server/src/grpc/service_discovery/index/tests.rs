@@ -268,10 +268,7 @@ async fn local_report_and_authenticated_peer_invalidation_refresh_without_config
         .code(),
         tonic::Code::PermissionDenied
     );
-    assert_eq!(
-        state.discovery.slot("default").generation(),
-        before
-    );
+    assert_eq!(state.discovery.slot("default").generation(), before);
     request
         .extensions_mut()
         .insert(Principal::Peer(PeerPrincipal {
@@ -279,10 +276,7 @@ async fn local_report_and_authenticated_peer_invalidation_refresh_without_config
             pod_uid: "other-pod".into(),
         }));
     crate::config_delivery::handle_peer_notify_config_update(&state, request).unwrap();
-    assert_eq!(
-        state.discovery.slot("default").generation(),
-        before + 1
-    );
+    assert_eq!(state.discovery.slot("default").generation(), before + 1);
     assert!(
         cached_snapshot(&state, "default")
             .await
