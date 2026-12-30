@@ -131,10 +131,10 @@ Additional built-in limits enforced in
 
 | gRPC code | Typical cause |
 | --- | --- |
-| `FAILED_PRECONDITION` | `[openshell.supervisor.app_listener].enabled` is `false`. |
+| `FAILED_PRECONDITION` | `[openshell.supervisor.app_listener].enabled` is `false`, or a user or operator caller selected a workspace that is being deleted. |
 | `UNAUTHENTICATED` | Missing, invalid, or expired credential (including expired `OU=discovery` certificates). |
 | `PERMISSION_DENIED` | `discovery_enabled` is `false`, missing `sandbox:read`/workspace role, missing platform admin for `all_workspaces`, or unsupported principal type. |
-| `NOT_FOUND` | Selected named workspace does not exist. |
+| `NOT_FOUND` | A user or operator caller selected a named workspace that does not exist. `OU=discovery` readers instead get a successful, empty snapshot for a missing or terminating workspace. |
 | `INVALID_ARGUMENT` | Empty or invalid workspace name. |
 | `RESOURCE_EXHAUSTED` | Payload, metadata, unary, watch (including the 16-watch per-workspace cap), or per-workspace `max_workspace_cache_bytes` budget exceeded. |
 | `UNAVAILABLE` | Storage failure, workspace set changed during collection, or `10s` deadline exceeded. |
