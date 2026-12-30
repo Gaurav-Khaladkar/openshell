@@ -218,7 +218,7 @@ impl DiscoveryState {
         evict_cache_to_budget(&mut cache, budget, keep);
     }
 
-    fn slot(&self, workspace: &str) -> Result<CacheSlot, Status> {
+    fn slot(&self, workspace: &str) -> CacheSlot {
         let budget = self.total_cache_budget();
         let mut cache = self
             .cache
@@ -227,12 +227,12 @@ impl DiscoveryState {
         let now = tokio::time::Instant::now();
         if let Some((used, slot)) = cache.get_mut(workspace) {
             *used = now;
-            return Ok(slot.clone());
+            return slot.clone();
         }
         let slot = Arc::new(index::Slot::new());
         cache.insert(workspace.to_string(), (now, slot.clone()));
         evict_cache_to_budget(&mut cache, budget, workspace);
-        Ok(slot)
+        slot
     }
 }
 
@@ -286,7 +286,7 @@ async fn cached_snapshot(
 ) -> Result<ServiceRouteSnapshot, Status> {
     let release = SlotRelease {
         discovery: &state.discovery,
-        slot: Some(state.discovery.slot(workspace)?),
+        slot: Some(state.discovery.slot(workspace)),
     };
     let slot = release.slot.as_ref().expect("slot held for read");
     slot.read(state, workspace).await
@@ -668,7 +668,7 @@ pub async fn watch(
 /// Test-only synchronization; public RPCs read the maintained frame.
 #[cfg(test)]
 async fn snapshot(state: &ServerState, workspace: &str) -> Result<ServiceRouteSnapshot, Status> {
-    let slot = state.discovery.slot(workspace)?;
+    let slot = state.discovery.slot(workspace);
     let result = slot.index.lock().await.refresh(state, workspace).await;
     slot.publish(slot.generation(), result.clone());
     result

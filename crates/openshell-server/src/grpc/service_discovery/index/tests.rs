@@ -122,7 +122,7 @@ async fn hints_refresh_without_one_second_scans_and_missed_notifications_have_a_
             .len(),
         1
     );
-    let slot = state.discovery.slot("default").unwrap();
+    let slot = state.discovery.slot("default");
     let first = slot.index.lock().await.refreshes;
     let mut frame = slot.frame.borrow().clone().unwrap();
     frame.1.as_mut().unwrap().routes[0].expires_at =
@@ -183,7 +183,7 @@ async fn hints_refresh_without_one_second_scans_and_missed_notifications_have_a_
     );
     assert_eq!(slot.index.lock().await.refreshes, first + 1);
     slot.publish(
-        state.discovery.slot("default").unwrap().generation(),
+        state.discovery.slot("default").generation(),
         Err(Status::unavailable("synchronization failed")),
     );
     assert_eq!(
@@ -250,7 +250,7 @@ async fn local_report_and_authenticated_peer_invalidation_refresh_without_config
             ),
         })),
     });
-    let before = state.discovery.slot("default").unwrap().generation();
+    let before = state.discovery.slot("default").generation();
     assert_eq!(
         crate::config_delivery::handle_peer_notify_config_update(
             &state,
@@ -269,7 +269,7 @@ async fn local_report_and_authenticated_peer_invalidation_refresh_without_config
         tonic::Code::PermissionDenied
     );
     assert_eq!(
-        state.discovery.slot("default").unwrap().generation(),
+        state.discovery.slot("default").generation(),
         before
     );
     request
@@ -280,7 +280,7 @@ async fn local_report_and_authenticated_peer_invalidation_refresh_without_config
         }));
     crate::config_delivery::handle_peer_notify_config_update(&state, request).unwrap();
     assert_eq!(
-        state.discovery.slot("default").unwrap().generation(),
+        state.discovery.slot("default").generation(),
         before + 1
     );
     assert!(
@@ -317,7 +317,7 @@ async fn ongoing_notifications_do_not_starve_an_already_admitted_read() {
     let (state, owner, report) = installed_fixture().await;
     accept(&state, &owner, &report).await.unwrap();
     let snapshot = cached_snapshot(&state, "default").await.unwrap();
-    let slot = state.discovery.slot("default").unwrap();
+    let slot = state.discovery.slot("default");
     let busy = state
         .discovery
         .collections
@@ -326,7 +326,7 @@ async fn ongoing_notifications_do_not_starve_an_already_admitted_read() {
         .await
         .unwrap();
     state.discovery.invalidate(Some("default"));
-    let admitted = state.discovery.slot("default").unwrap().generation();
+    let admitted = state.discovery.slot("default").generation();
     let mut read = Box::pin(cached_snapshot(&state, "default"));
     assert!(
         tokio::time::timeout(Duration::from_millis(10), &mut read)
@@ -616,7 +616,7 @@ async fn unused_workers_stop_polling_and_restart_on_demand() {
     tokio::task::yield_now().await;
     tokio::time::advance(IDLE_TIMEOUT + Duration::from_secs(1)).await;
     tokio::task::yield_now().await;
-    let slot = state.discovery.slot("default").unwrap();
+    let slot = state.discovery.slot("default");
     assert!(!slot.usage.lock().unwrap().running);
     let stopped_at = slot.index.lock().await.refreshes;
     tokio::time::advance(Duration::from_secs(1)).await;
@@ -747,7 +747,7 @@ async fn transient_storage_errors_preserve_indexes_without_publishing_stale_rout
             .len(),
         1
     );
-    let slot = state.discovery.slot("default").unwrap();
+    let slot = state.discovery.slot("default");
     let (versions, authority, endpoint_payload) = {
         let index = slot.index.lock().await;
         (
@@ -806,8 +806,8 @@ async fn invalidations_are_local_to_cached_workspaces_and_ignore_config_only_cha
     accept(&state, &owner, &report).await.unwrap();
     cached_snapshot(&state, "default").await.unwrap();
     cached_snapshot(&state, "unrelated").await.unwrap();
-    let changed = state.discovery.slot("default").unwrap();
-    let unrelated = state.discovery.slot("unrelated").unwrap();
+    let changed = state.discovery.slot("default");
+    let unrelated = state.discovery.slot("unrelated");
     let changed_before = changed.generation();
     let unrelated_before = unrelated.generation();
     let unrelated_refreshes = unrelated.index.lock().await.refreshes;
@@ -849,10 +849,7 @@ async fn invalidations_are_local_to_cached_workspaces_and_ignore_config_only_cha
     assert_eq!(unrelated.generation(), unrelated_before + 1);
 }
 
-async fn populate_workspace(
-    state: &Arc<ServerState>,
-    workspace: &str,
-) -> crate::supervisor_owner::OwnerGuard {
+async fn populate_workspace(state: &Arc<ServerState>, workspace: &str) {
     let mut sandbox = state
         .store
         .get_message::<Sandbox>("sandbox")
@@ -903,28 +900,23 @@ async fn populate_workspace(
         lease_sequence: 1,
     };
     accept(state, &owner, &report).await.unwrap();
-    owner
 }
 
 #[tokio::test]
 async fn more_than_16_populated_workspaces_hydrate_concurrently_without_thrash() {
     let (state, owner, report) = installed_fixture().await;
     accept(&state, &owner, &report).await.unwrap();
-    let mut owners = vec![owner];
     let workspaces: Vec<String> = (0..20).map(|i| format!("ws-{i:02}")).collect();
     for ws in &workspaces {
-        owners.push(populate_workspace(&state, ws).await);
+        populate_workspace(&state, ws).await;
     }
 
     // Concurrent cold hydration across 20 populated workspaces (exceeding the
     // old 16-slot limit and the 4-permit collections semaphore) must succeed.
-    let initial = futures::future::try_join_all(
-        workspaces
-            .iter()
-            .map(|ws| cached_snapshot(&state, ws)),
-    )
-    .await
-    .unwrap();
+    let initial =
+        futures::future::try_join_all(workspaces.iter().map(|ws| cached_snapshot(&state, ws)))
+            .await
+            .unwrap();
     assert_eq!(initial.len(), 20);
     for snapshot in &initial {
         assert_eq!(snapshot.routes.len(), 1);
@@ -933,25 +925,22 @@ async fn more_than_16_populated_workspaces_hydrate_concurrently_without_thrash()
 
     let mut before = Vec::new();
     for ws in &workspaces {
-        let slot = state.discovery.slot(ws).unwrap();
+        let slot = state.discovery.slot(ws);
         let refreshes = slot.index.lock().await.refreshes;
         before.push((ws.clone(), slot, refreshes));
     }
 
     // Repeated reads must reuse the same cached slots and incremental indexes
     // without evicting or forcing cold rebuilds.
-    let repeated = futures::future::try_join_all(
-        workspaces
-            .iter()
-            .map(|ws| cached_snapshot(&state, ws)),
-    )
-    .await
-    .unwrap();
+    let repeated =
+        futures::future::try_join_all(workspaces.iter().map(|ws| cached_snapshot(&state, ws)))
+            .await
+            .unwrap();
     for snapshot in &repeated {
         assert_eq!(snapshot.routes.len(), 1);
     }
     for (ws, old_slot, refreshes_before) in before {
-        let slot = state.discovery.slot(&ws).unwrap();
+        let slot = state.discovery.slot(&ws);
         assert!(Arc::ptr_eq(&old_slot, &slot));
         assert_eq!(slot.index.lock().await.refreshes, refreshes_before);
     }
@@ -969,15 +958,17 @@ async fn byte_budget_evicts_stopped_slots_and_cleans_up_after_release() {
     })
     .unwrap();
     let discovery = &state.discovery;
-    let stopped = discovery.slot("stopped-old").unwrap();
+    let stopped = discovery.slot("stopped-old");
     stopped.set_cached_bytes_for_test(6000);
     stopped.set_running_for_test(false);
-    let running = discovery.slot("running-old").unwrap();
+    let running = discovery.slot("running-old");
     running.set_cached_bytes_for_test(3000);
     running.set_running_for_test(true);
-    let current = discovery.slot("current").unwrap();
+    let current = discovery.slot("current");
     current.set_cached_bytes_for_test(3000);
     current.set_running_for_test(true);
+    // A simulated running worker must have a frame for the later cached read.
+    current.publish(current.generation(), Ok(ServiceRouteSnapshot::default()));
     drop((stopped, running, current));
 
     discovery.evict_excess("current");
@@ -991,7 +982,7 @@ async fn byte_budget_evicts_stopped_slots_and_cleans_up_after_release() {
     // Temporary overshoot is allowed while all candidates remain referenced,
     // then cleaned up automatically when the caller releases its handle via
     // cached_snapshot's drop guard.
-    let pinned_running = discovery.slot("running-old").unwrap();
+    let pinned_running = discovery.slot("running-old");
     pinned_running.set_cached_bytes_for_test(10_000);
     discovery.evict_excess("current");
     assert!(discovery.cache.lock().unwrap().contains_key("running-old"));
@@ -1013,7 +1004,7 @@ fn empty_workspace_slots_charge_overhead_and_evict_under_budget() {
     })
     .unwrap();
     for i in 0..10 {
-        let _ = discovery.slot(&format!("empty-{i:02}")).unwrap();
+        let _ = discovery.slot(&format!("empty-{i:02}"));
     }
     let cache = discovery.cache.lock().unwrap();
     assert_eq!(cache.len(), 3);

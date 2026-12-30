@@ -146,10 +146,8 @@ impl Slot {
                             .map_err(|_| Status::unavailable("discovery index closed"))?;
                         let mut index = slot.index.lock().await;
                         let result = index.refresh(&state, &workspace).await;
-                        slot.cached_bytes.store(
-                            index.cached_bytes(),
-                            std::sync::atomic::Ordering::Relaxed,
-                        );
+                        slot.cached_bytes
+                            .store(index.cached_bytes(), std::sync::atomic::Ordering::Relaxed);
                         result
                     }
                     .await;
